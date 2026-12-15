@@ -1,0 +1,7 @@
+chr1	genetrack	.	990	1010	30	+	.	stddev=1.12
+chr1	genetrack	.	1025	1045	26	-	.	stddev=1.08
+chr1	genetrack	.	4990	5010	25	+	.	stddev=0.63
+chr1	genetrack	.	5025	5045	20	-	.	stddev=0.63
+chr1	genetrack	.	8990	9010	10	+	.	stddev=0.0
+chr2	genetrack	.	1990	2010	18	+	.	stddev=0.67
+chr2	genetrack	.	2025	2045	18	-	.	stddev=0.67

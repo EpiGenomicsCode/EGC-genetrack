@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "egc-genetrack"
+version = "3.0.0"
+description = "Modernized, high-speed GeneTrack, CWPair, and RepMatch suite with direct BAM support for ChIP-exo and high-resolution genomics"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "EGC / Pugh Lab Contributors" },
+]
+keywords = ["bioinformatics", "genomics", "chip-exo", "chip-seq", "genetrack", "peak-calling", "cwpair", "repmatch"]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "matplotlib>=3.8",
+    "numba>=0.60",
+]
+
+[project.optional-dependencies]
+bam = ["pysam>=0.22"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+genetrack = "genetrack.cli:genetrack_main"
+cwpair = "genetrack.cli:cwpair_main"
+repmatch = "genetrack.cli:repmatch_main"
+gff2repmatch = "genetrack.cli:gff2repmatch_main"
+egc-genetrack = "genetrack.cli:suite_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

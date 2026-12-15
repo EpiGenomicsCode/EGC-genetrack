@@ -1,0 +1,7 @@
+# Generated deterministic toy scIDX
+chrom	index	forward	reverse	value
+chr1	886	10	0	10
+chr1	1149	0	12	12
+chr1	7000	2	0	2
+chr2	2916	8	0	8
+chr2	3119	0	8	8
