@@ -1,5 +1,27 @@
-"""Modernized GeneTrack, CWPair, and RepMatch suite."""
+"""Modernized GeneTrack, CWPair, and RepMatch suite for high-resolution genomics."""
 
+from .caller import (
+    build_gaussian_kernel,
+    call_peaks_chromosome,
+    call_peaks_file,
+)
+from .convert import convert_genetrack_to_repmatch_gff
+from .cwpair import (
+    compute_perc95,
+    pair_peaks,
+    parse_peak_file,
+    process_cwpair_file,
+    write_cwpair_statistics,
+)
+from .io import (
+    iter_bam_chromosomes,
+    iter_reads_chromosomes,
+    natural_chrom_key,
+    read_called_peaks,
+    read_replicate_peaks,
+    write_called_peaks,
+    write_scidx,
+)
 from .models import (
     CalledPeak,
     ChromosomeReads,
@@ -9,11 +31,18 @@ from .models import (
     RepMatchResult,
     ReplicatePeak,
 )
+from .repmatch import (
+    discover_replicate_files,
+    match_replicates,
+    parse_replicate_file,
+    process_repmatch_files,
+)
 
 __version__ = "3.0.0"
 
 __all__ = [
     "__version__",
+    # Shared models
     "ChromosomeReads",
     "CalledPeak",
     "PeakPair",
@@ -21,4 +50,29 @@ __all__ = [
     "ReplicatePeak",
     "MatchedGroup",
     "RepMatchResult",
+    # I/O
+    "natural_chrom_key",
+    "iter_bam_chromosomes",
+    "iter_reads_chromosomes",
+    "write_scidx",
+    "read_called_peaks",
+    "write_called_peaks",
+    "read_replicate_peaks",
+    # GeneTrack peak calling
+    "build_gaussian_kernel",
+    "call_peaks_chromosome",
+    "call_peaks_file",
+    # CWPair peak pairing
+    "compute_perc95",
+    "parse_peak_file",
+    "pair_peaks",
+    "process_cwpair_file",
+    "write_cwpair_statistics",
+    # RepMatch replicate matching
+    "discover_replicate_files",
+    "parse_replicate_file",
+    "match_replicates",
+    "process_repmatch_files",
+    # Conversion
+    "convert_genetrack_to_repmatch_gff",
 ]
