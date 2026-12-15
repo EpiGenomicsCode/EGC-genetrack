@@ -55,17 +55,28 @@ def test_public_api_exports() -> None:
         "natural_chrom_key",
         "iter_bam_chromosomes",
         "iter_reads_chromosomes",
+        "PeakStreamWriter",
+        "ScIdxStreamWriter",
         "write_scidx",
         "read_called_peaks",
         "write_called_peaks",
         "read_replicate_peaks",
         "call_peaks_chromosome",
         "call_peaks_file",
+        "stream_peaks_file",
         "pair_peaks",
         "process_cwpair_file",
         "write_cwpair_statistics",
         "match_replicates",
         "process_repmatch_files",
+        "ResourceEstimate",
+        "detect_system_ram_bytes",
+        "get_current_max_rss_mb",
+        "count_peak_records_fast",
+        "estimate_genetrack_resources",
+        "estimate_cwpair_resources",
+        "estimate_repmatch_resources",
+        "format_resource_report",
         "convert_genetrack_to_repmatch_gff",
     ]
     for sym in expected:
@@ -470,3 +481,209 @@ def test_fast_pipeline_performance_sanity(tmp_path: Path) -> None:
     assert len(cw_res.pairs) == 1000
     assert cw_res.final_mode == 35
     assert elapsed < 3.0, f"200k-read BAM -> genetrack -> cwpair took {elapsed:.2f}s (expected < 3.0s)"
+
+
+def test_cli_estimate_resources_all_entry_points(
+    toy_se_bam: Path,
+    toy_genetrack_gff: Path,
+    toy_replicate_bams: list[Path],
+    tmp_path: Path,
+) -> None:
+    """--estimate-resources prints Resource Estimate report and exits 0 without writing outputs."""
+    gt_out = tmp_path / "should_not_exist.gff"
+    gt_proc = subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "--estimate-resources",
+            "-o", str(gt_out),
+            str(toy_se_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Resource Estimate [genetrack]" in gt_proc.stdout
+    assert "Estimated peak RAM:" in gt_proc.stdout
+    assert not gt_out.exists()
+
+    cw_dir = tmp_path / "should_not_exist_cw"
+    cw_proc = subprocess.run(
+        [
+            _cli_exe("cwpair"),
+            "--estimate-resources",
+            "--output-dir", str(cw_dir),
+            str(toy_genetrack_gff),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Resource Estimate [cwpair]" in cw_proc.stdout
+    assert "low-memory" in cw_proc.stdout
+    assert not cw_dir.exists()
+
+    rm_dir = tmp_path / "should_not_exist_rm"
+    rm_inputs = [
+        str(DATA_DIR / "toy_cwpair_rep1.gff"),
+        str(DATA_DIR / "toy_cwpair_rep2.gff"),
+        str(DATA_DIR / "toy_cwpair_rep3.gff"),
+    ]
+    rm_proc = subprocess.run(
+        [
+            _cli_exe("repmatch"),
+            "--estimate-resources",
+            "--low-memory",
+            "--output-dir", str(rm_dir),
+            *rm_inputs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Resource Estimate [repmatch]" in rm_proc.stdout
+    assert "low-memory" in rm_proc.stdout
+    assert not rm_dir.exists()
+
+    pipe_dir = tmp_path / "should_not_exist_pipe"
+    pipe_proc = subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "--estimate-resources",
+            "-o", str(pipe_dir),
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Resource Estimate [genetrack]" in pipe_proc.stdout
+    assert "Resource Estimate [cwpair]" in pipe_proc.stdout
+    assert "Resource Estimate [repmatch]" in pipe_proc.stdout
+    assert not pipe_dir.exists()
+
+    # Also verify pipeline --estimate-resources works without requiring -o
+    pipe_no_out = subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "--estimate-resources",
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Resource Estimate [genetrack]" in pipe_no_out.stdout
+
+
+def test_cli_repmatch_low_memory_vs_no_low_memory_parity(tmp_path: Path) -> None:
+    """repmatch --low-memory and --no-low-memory produce identical files and accurate CLI logs."""
+    rm_inputs = [
+        str(DATA_DIR / "toy_cwpair_rep1.gff"),
+        str(DATA_DIR / "toy_cwpair_rep2.gff"),
+        str(DATA_DIR / "toy_cwpair_rep3.gff"),
+    ]
+    dir_low = tmp_path / "rm_low"
+    dir_std = tmp_path / "rm_std"
+
+    proc_low = subprocess.run(
+        [
+            _cli_exe("repmatch"),
+            "-m", "closest",
+            "-d", "50",
+            "-r", "2",
+            "--low-memory",
+            "--no-plots",
+            "-v",
+            "--output-dir", str(dir_low),
+            *rm_inputs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    proc_std = subprocess.run(
+        [
+            _cli_exe("repmatch"),
+            "-m", "closest",
+            "-d", "50",
+            "-r", "2",
+            "--no-low-memory",
+            "--no-plots",
+            "-v",
+            "--output-dir", str(dir_std),
+            *rm_inputs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    for fname in ("summary.gff", "detail.txt", "orphan.txt", "key.txt"):
+        assert (dir_low / fname).read_text(encoding="utf-8") == (
+            dir_std / fname
+        ).read_text(encoding="utf-8"), f"Mismatch in {fname} between --low-memory and --no-low-memory"
+
+    # Both modes must report exact non-zero matched group & orphan counts (not 0/0 in low-memory)
+    assert "RepMatch (closest): 4 matched groups, 3 orphans" in proc_low.stderr
+    assert "RepMatch (closest): 4 matched groups, 3 orphans" in proc_std.stderr
+    # Verbose mode logs Peak process RSS
+    assert "Peak process RSS:" in proc_low.stderr
+    assert "Peak process RSS:" in proc_std.stderr
+
+
+def test_cli_genetrack_streaming_path_end_to_end_on_toy_bams(
+    toy_se_bam: Path,
+    toy_replicate_bams: list[Path],
+    tmp_path: Path,
+) -> None:
+    """genetrack CLI streaming path matches in-memory call_peaks_file byte-for-byte and logs RSS."""
+    cli_out = tmp_path / "cli_stream.gff"
+    api_out = tmp_path / "api_inmem.gff"
+
+    proc = subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "-s", "5",
+            "-e", "20",
+            "-F", "1",
+            "-o", str(cli_out),
+            "-v",
+            str(toy_se_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    _, api_peaks = call_peaks_file(
+        toy_se_bam,
+        output_path=api_out,
+        sigma=5.0,
+        exclusion=20,
+        min_reads=1.0,
+    )
+
+    assert cli_out.read_text(encoding="utf-8") == api_out.read_text(encoding="utf-8")
+    assert f"Wrote {len(api_peaks)} peaks" in proc.stderr
+    assert "Peak process RSS:" in proc.stderr
+
+    # Also verify pipeline Stage 1 (streaming) + Stage 2 (--low-memory) + Stage 3 (--low-memory)
+    pipe_dir = tmp_path / "pipe_low_mem"
+    pipe_proc = subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "-o", str(pipe_dir),
+            "--low-memory",
+            "--no-plots",
+            "-v",
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Stage 3 [repmatch closest]: 3 matched groups, 3 orphans" in pipe_proc.stderr
+    assert "Peak process RSS:" in pipe_proc.stderr
+    assert (pipe_dir / "repmatch" / "summary.gff").exists()

@@ -172,6 +172,52 @@ Reproduce locally:
 
 ---
 
+## Memory Usage, Mammalian Scaling & Resource Estimation
+
+All three pipeline stages are engineered for bounded-RAM mammalian whole-genome workloads (including dense MNase-seq nucleosome maps with **1M–15M called sites/sample across 6–10 biological replicates**):
+
+- **`genetrack` CLI & `stream_peaks_file()`** stream one chromosome at a time with bounded-RAM BAM/text compaction, 2 Mb capped wide-island convolution windows, zero-`.tolist()` Numba exclusion/scoring, and streaming GFF/BED/scIDX writers — never materializing whole-genome `CalledPeak` objects in RAM.
+- **`cwpair`** defaults to `--low-memory` (compact columnar NumPy + Numba streaming, ~24 B/peak; opt out with `--no-low-memory`), matching legacy/object-mode output byte-for-byte.
+- **`repmatch`** automatically activates `--low-memory` (compact columnar NumPy + Numba matching & streaming writers) whenever total input peaks `>= 1,000,000`, or explicitly via `--low-memory` (opt out with `--no-low-memory`).
+- **Pre-flight sizing (`--estimate-resources`)** is available on `genetrack`, `cwpair`, `repmatch`, and `egc-genetrack {call,pair,repmatch,pipeline}` to inspect peak RAM requirements, system RAM safety thresholds (70%), and workflow tips before running heavy computation. Pass `-v`/`--verbose` on any run to log final peak process RSS (`get_current_max_rss_mb()`).
+
+### Measured Memory Improvements (Before vs. After)
+
+Measured in isolated subprocesses on Apple Silicon (Python 3.12; reproduce via `.venv/bin/python benchmarks/benchmark_runtime.py --mammalian-memory`):
+
+| Stage / Stress Workload | Before (Object-Mode Baseline) | After (Streaming / `--low-memory`) | Wall Time |
+|---|---|---|---|
+| `genetrack` ultra-dense 249 Mb `chr1` (~9.96M unique positions → `9,960,000` peaks) | `3,278 MB` max RSS | **`404 MB` max RSS** *(~`550 MB` from raw `.scidx`)* | `8.8–11.2 s` |
+| `cwpair` (`mode`, `500,000` strand peaks → `250,000` pairs) | `~330+ MB` (boxed `CalledPeak`/`PeakPair`) | **`~197 MB` total process RSS** *(~`24 MiB` peak working RAM)* | `0.45–0.49 s` |
+| `repmatch` (`closest`, `6 × 500,000 = 3,000,000` peaks → `500,000` 6-way groups) | `~1,800+ MB` (boxed `ReplicatePeak`/`MatchedGroup`) | **`~263 MB` max RSS** *(~`416 MB` cold-process GFF parse)* | `4.6–5.1 s` |
+
+### Mammalian Nucleosome RAM Sizing Guide (1M–15M Peaks/Sample × 6–10 Samples)
+
+`genetrack` (streaming) and `cwpair` (`--low-memory`) process one file / one chromosome at a time and stay well below **1–2 GB RAM** even on full mammalian genomes. Peak cohort memory is governed by **`repmatch`** holding all replicates in memory for multi-way matching:
+
+| Cohort Scale (Peaks/Sample × Replicates) | Total Input Peaks | `repmatch --low-memory` Est. Peak (Recommended RAM) | Standard Object Mode (`--no-low-memory`) Est. Peak | Recommended Node / Strategy |
+|---|---|---|---|---|
+| **1M × 6 samples** | 6,000,000 | **~485 MB** *(rec. ~0.7 GB)* | ~3.2 GB *(rec. ~4.8 GB)* | Any laptop / 4 GB+ node (auto `--low-memory`) |
+| **5M × 6 samples** | 30,000,000 | **~1.7 GB** *(rec. ~2.5 GB)* | ~15.5 GB *(rec. ~23.2 GB)* | 8 GB+ laptop/node with `--low-memory --no-plots` |
+| **10M × 8 samples** | 80,000,000 | **~4.1 GB** *(rec. ~6.1 GB)* | ~39.7 GB *(rec. ~59.5 GB)* | 16 GB+ node with `--low-memory --no-plots`, or shard per chromosome on `<16 GB` nodes |
+| **15M × 10 samples** | 150,000,000 | **~7.3 GB** *(rec. ~11.0 GB)* | ~72.8 GB *(rec. ~109.2 GB)* | 16–32 GB node with `--low-memory --no-plots`, or shard per chromosome on `<16 GB` nodes |
+
+### Operational Guidance for Large Mammalian Cohorts
+
+1. **Check RAM before launching (`--estimate-resources`)**:
+   ```bash
+   genetrack --estimate-resources sample_rep*.bam
+   cwpair --estimate-resources rep1_peaks.gff
+   repmatch --estimate-resources --low-memory cwpair_rep*/S_*.gff
+   egc-genetrack pipeline --estimate-resources sample_rep*.bam
+   ```
+2. **Filter weak background calls upstream**: Raise `genetrack -F/--filter` (e.g., `-F 3` or `-F 5`) or `cwpair -f/-F` to remove low-count noise peaks before multi-replicate matching; this shrinks both RAM and runtime linearly.
+3. **Prefer single-method & `--no-plots` on multi-million-peak runs**: Use `-m closest` or `-m largest` (avoiding `-m all`, which retains input arrays across two passes) and pass `--no-plots` to skip matplotlib rendering overhead.
+4. **Per-chromosome sharding on `<16 GB` nodes** (e.g., running `genetrack -c chr1 ...` and sharded `repmatch` per chromosome) cuts peak RAM by ~10× (under 1 GB/chromosome for human/mouse).
+   > **Caveat on median normalization:** `repmatch` normalizes read counts across replicates using the median of matched peaks across all chromosomes in the run. Running `repmatch` independently per chromosome normalizes each chromosome to its own per-chromosome replicate median rather than the genome-wide replicate median; if exact genome-wide median-ratio scaling is required across chromosomes, either run genome-wide `repmatch --low-memory` on a `>=16 GB` node or rescale per-chromosome outputs afterward using the genome-wide replicate medians.
+
+---
+
 ## Testing & Toy Data Validation
 
 Committed deterministic toy datasets under [`tests/data/`](tests/data/) validate every stage (single-end and paired-end `.bam`/`.bai` + ground-truth `.scidx`, 3-replicate BAMs, GeneTrack GFFs, and CWPair GFFs):

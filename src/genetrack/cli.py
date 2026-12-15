@@ -18,11 +18,21 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from .caller import call_peaks_file
+from .caller import stream_peaks_file
 from .convert import convert_genetrack_to_repmatch_gff
 from .cwpair import process_cwpair_file, write_cwpair_statistics
 from .io import iter_reads_chromosomes, write_scidx
+from .models import RepMatchResult
 from .repmatch import process_repmatch_files
+from .resources import (
+    ResourceEstimate,
+    detect_system_ram_bytes,
+    estimate_cwpair_resources,
+    estimate_genetrack_resources,
+    estimate_repmatch_resources,
+    format_resource_report,
+    get_current_max_rss_mb,
+)
 
 logger = logging.getLogger("genetrack")
 
@@ -38,6 +48,26 @@ def _configure_logging(verbose: bool = False, quiet: bool = False) -> None:
         level=level,
         force=True,
     )
+
+
+def _log_peak_rss(verbose: bool) -> None:
+    if verbose:
+        logger.info("Peak process RSS: %.1f MB", get_current_max_rss_mb())
+
+
+def _repmatch_counts(res: RepMatchResult) -> tuple[int, int]:
+    """Return exact (matched_groups, orphans) counts even when low_memory=True."""
+    n_groups = (
+        len(res.groups)
+        if res.groups
+        else sum(v for k, v in res.replicate_count_hist.items() if k >= 2)
+    )
+    n_orphans = (
+        len(res.orphans)
+        if res.orphans
+        else res.replicate_count_hist.get(1, 0)
+    )
+    return n_groups, n_orphans
 
 
 def _expand_input_files(
@@ -195,6 +225,11 @@ def _add_genetrack_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Rank exclusion candidates by raw read sum before smoothed height (legacy v2 tie order).",
     )
+    parser.add_argument(
+        "--estimate-resources",
+        action="store_true",
+        help="Print estimated peak RAM and sizing guidance for the inputs and exit 0 without calling peaks.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error messages.")
 
@@ -205,6 +240,11 @@ def _run_genetrack_args(args: argparse.Namespace) -> int:
     if not files:
         logger.error("No input files found.")
         return 1
+
+    if args.estimate_resources:
+        est = estimate_genetrack_resources(files, streaming=True)
+        print(format_resource_report(est))
+        return 0
 
     if args.export_idx and len(files) > 1:
         raise ValueError("--export-idx can only be used with a single input file.")
@@ -220,7 +260,7 @@ def _run_genetrack_args(args: argparse.Namespace) -> int:
                 ext = "narrowPeak" if args.fmt == "narrowpeak" else args.fmt
                 target_output = out_arg / f"{fpath.stem}.{ext}"
 
-        out_path, peaks = call_peaks_file(
+        out_path, n_peaks = stream_peaks_file(
             fpath,
             output_path=target_output,
             sigma=args.sigma,
@@ -242,7 +282,8 @@ def _run_genetrack_args(args: argparse.Namespace) -> int:
             shift=args.shift,
             chrom=args.chrom,
         )
-        logger.info("Wrote %d peaks to %s", len(peaks), out_path)
+        logger.info("Wrote %d peaks to %s", n_peaks, out_path)
+    _log_peak_rss(args.verbose)
     return 0
 
 
@@ -344,6 +385,17 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("-z", "--gzip", action="store_true", help="Gzip-compress output tables.")
     parser.add_argument("--output-dir", default=None, help="Explicit output directory.")
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib plots.")
+    parser.add_argument(
+        "--low-memory",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use compact columnar NumPy/Numba streaming backend (default: enabled; disable with --no-low-memory).",
+    )
+    parser.add_argument(
+        "--estimate-resources",
+        action="store_true",
+        help="Print estimated peak RAM and sizing guidance for the inputs and exit 0 without pairing peaks.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error messages.")
 
@@ -364,6 +416,16 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
         logger.error("No input peak files found.")
         return 1
 
+    if args.estimate_resources:
+        est = estimate_cwpair_resources(
+            files,
+            method=args.method,
+            sort_score=args.sort_score,
+            low_memory=args.low_memory,
+        )
+        print(format_resource_report(est))
+        return 0
+
     threshold = _resolve_cwpair_threshold(args.absolute_threshold, args.rel_threshold)
     all_stats: list[dict] = []
     for fpath in files:
@@ -381,10 +443,12 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
             sort_score=args.sort_score,
             gzip_output=args.gzip,
             generate_plots=not args.no_plots,
+            low_memory=args.low_memory,
         )
         all_stats.extend(stats)
     if len(files) > 1:
         write_cwpair_statistics(all_stats)
+    _log_peak_rss(args.verbose)
     return 0
 
 
@@ -475,6 +539,20 @@ def _add_repmatch_args(parser: argparse.ArgumentParser) -> None:
         help="Match peaks only within the same strand (useful for direct GeneTrack GFF inputs).",
     )
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib histograms.")
+    parser.add_argument(
+        "--low-memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Use compact columnar NumPy/Numba matching & streaming writers. "
+            "Auto-enables at >= 1,000,000 total input peaks unless --no-low-memory is set."
+        ),
+    )
+    parser.add_argument(
+        "--estimate-resources",
+        action="store_true",
+        help="Print estimated peak RAM and sizing guidance for the inputs and exit 0 without matching replicates.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
     parser.add_argument("-q", "--quiet", action="store_true", help="Suppress non-error messages.")
 
@@ -487,6 +565,30 @@ def _run_repmatch_args(args: argparse.Namespace) -> int:
     for raw in args.input_paths:
         if not Path(raw).exists():
             raise FileNotFoundError(f"Input path does not exist: {raw}")
+
+    if args.estimate_resources:
+        est = estimate_repmatch_resources(
+            args.input_paths,
+            low_memory=args.low_memory,
+            method=args.method,
+        )
+        print(format_resource_report(est))
+        return 0
+
+    if args.low_memory is None:
+        est = estimate_repmatch_resources(
+            args.input_paths,
+            low_memory=None,
+            method=args.method,
+        )
+        effective_low_memory = est.estimated_peaks >= 1_000_000
+        if effective_low_memory:
+            logger.info(
+                "Auto-enabling --low-memory for RepMatch (%d total input peaks >= 1,000,000).",
+                est.estimated_peaks,
+            )
+    else:
+        effective_low_memory = bool(args.low_memory)
 
     results = process_repmatch_files(
         args.input_paths,
@@ -501,14 +603,17 @@ def _run_repmatch_args(args: argparse.Namespace) -> int:
         plot_format=args.plot_format,
         strand_aware=args.strand_aware,
         generate_plots=not args.no_plots,
+        low_memory=effective_low_memory,
     )
     for res in results:
+        n_groups, n_orphans = _repmatch_counts(res)
         logger.info(
             "RepMatch (%s): %d matched groups, %d orphans",
             res.method,
-            len(res.groups),
-            len(res.orphans),
+            n_groups,
+            n_orphans,
         )
+    _log_peak_rss(args.verbose)
     return 0
 
 
@@ -590,7 +695,104 @@ def _run_bam2idx_args(args: argparse.Namespace) -> int:
     )
     out = write_scidx(chrom_iter, args.output_idx, include_header=not args.no_header)
     logger.info("Wrote scIDX to %s", out)
+    _log_peak_rss(args.verbose)
     return 0
+
+
+def _build_pipeline_resource_estimates(
+    files: list[Path],
+    args: argparse.Namespace,
+) -> list[ResourceEstimate]:
+    """Build Stage 1 (and projected Stage 2/3) resource estimates for pipeline --estimate-resources."""
+    estimates: list[ResourceEstimate] = []
+    gt_est = estimate_genetrack_resources(files, streaming=True)
+    estimates.append(gt_est)
+
+    sys_ram_bytes = detect_system_ram_bytes()
+    sys_ram_mb = (
+        round(float(sys_ram_bytes) / (1024.0 * 1024.0), 1)
+        if sys_ram_bytes is not None and sys_ram_bytes > 0
+        else None
+    )
+    bytes_per_mb = 1024.0 * 1024.0
+
+    per_file_peaks = [
+        estimate_genetrack_resources([f], streaming=True).estimated_peaks
+        for f in files
+    ]
+    max_file_peaks = max(per_file_peaks, default=0)
+    total_gt_peaks = sum(per_file_peaks)
+
+    if not args.skip_cwpair:
+        cw_low_mem = True if args.low_memory is None else bool(args.low_memory)
+        est_pairs = max_file_peaks // 2
+        if cw_low_mem:
+            cw_peak_mb = 160.0 + (max_file_peaks * 24.0 + est_pairs * 32.0) / bytes_per_mb
+            cw_mode = "projected low-memory (compact columnar)"
+        else:
+            cw_peak_mb = 160.0 + (max_file_peaks * 320.0 + est_pairs * 240.0) / bytes_per_mb
+            cw_mode = "projected standard (Python objects)"
+        cw_exceeds = (
+            sys_ram_mb is not None and cw_peak_mb > 0.70 * sys_ram_mb
+        ) or (not cw_low_mem and max_file_peaks >= 2_000_000)
+        estimates.append(
+            ResourceEstimate(
+                tool="cwpair",
+                input_summary=(
+                    f"{len(files)} file(s), ~{total_gt_peaks:,} projected strand peaks "
+                    f"(max ~{max_file_peaks:,}/file)"
+                ),
+                estimated_peaks=total_gt_peaks,
+                num_replicates=len(files),
+                mode_label=cw_mode,
+                estimated_peak_mb=round(cw_peak_mb, 1),
+                recommended_ram_mb=round(cw_peak_mb * 1.4, 1),
+                system_ram_mb=sys_ram_mb,
+                exceeds_safe_ram=cw_exceeds,
+            )
+        )
+
+    if not args.skip_repmatch and len(files) >= 2:
+        num_reps = len(files)
+        rm_total_peaks = (total_gt_peaks // 2) if not args.skip_cwpair else total_gt_peaks
+        est_groups = rm_total_peaks // num_reps
+        if args.low_memory is None:
+            rm_low_mem = rm_total_peaks >= 1_000_000
+            rm_mode = (
+                "projected auto -> low-memory (compact NumPy/Numba)"
+                if rm_low_mem
+                else "projected auto -> standard (Python objects)"
+            )
+        elif args.low_memory:
+            rm_low_mem = True
+            rm_mode = "projected low-memory (compact NumPy/Numba)"
+        else:
+            rm_low_mem = False
+            rm_mode = "projected standard (Python objects)"
+
+        if rm_low_mem:
+            rm_peak_mb = 180.0 + (rm_total_peaks * 24.0 + est_groups * (24.0 * num_reps + 32.0)) / bytes_per_mb
+        else:
+            rm_peak_mb = 180.0 + (rm_total_peaks * 320.0 + est_groups * (160.0 * num_reps + 400.0)) / bytes_per_mb
+        rm_exceeds = (
+            sys_ram_mb is not None and rm_peak_mb > 0.70 * sys_ram_mb
+        ) or (args.low_memory is False and rm_total_peaks >= 2_000_000)
+        avg_per_rep = rm_total_peaks // num_reps
+        estimates.append(
+            ResourceEstimate(
+                tool="repmatch",
+                input_summary=f"{num_reps} replicates, ~{rm_total_peaks:,} projected peaks (~{avg_per_rep:,}/rep)",
+                estimated_peaks=rm_total_peaks,
+                num_replicates=num_reps,
+                mode_label=rm_mode,
+                estimated_peak_mb=round(rm_peak_mb, 1),
+                recommended_ram_mb=round(rm_peak_mb * 1.5, 1),
+                system_ram_mb=sys_ram_mb,
+                exceeds_safe_ram=rm_exceeds,
+            )
+        )
+
+    return estimates
 
 
 def _run_pipeline_args(args: argparse.Namespace) -> int:
@@ -600,11 +802,22 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
         logger.error("No input files provided to pipeline.")
         return 1
 
+    if args.estimate_resources:
+        reports = [
+            format_resource_report(est)
+            for est in _build_pipeline_resource_estimates(files, args)
+        ]
+        print("\n\n".join(reports))
+        return 0
+
+    if not args.output_dir:
+        raise ValueError("--output-dir (-o) is required unless --estimate-resources is specified.")
+
     out_root = Path(args.output_dir)
     gt_dir = out_root / "genetrack"
     gt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: GeneTrack peak calling directly from BAM/IDX/GFF/BED
+    # Stage 1: GeneTrack peak calling directly from BAM/IDX/GFF/BED (bounded-RAM streaming)
     gt_gffs: list[Path] = []
     for fpath in files:
         stem = fpath.name
@@ -612,7 +825,7 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             if stem.lower().endswith(sfx):
                 stem = stem[: -len(sfx)]
         gt_out = gt_dir / f"{stem}_genetrack.gff"
-        out_path, peaks = call_peaks_file(
+        out_path, n_peaks = stream_peaks_file(
             fpath,
             output_path=gt_out,
             sigma=args.sigma,
@@ -633,11 +846,12 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             shift=args.shift,
             chrom=args.chrom,
         )
-        logger.info("Stage 1 [genetrack] %s -> %d peaks (%s)", fpath.name, len(peaks), out_path)
+        logger.info("Stage 1 [genetrack] %s -> %d peaks (%s)", fpath.name, n_peaks, out_path)
         gt_gffs.append(out_path)
 
     # Stage 2: Optional CWPair peak pairing
     repmatch_inputs: list[Path] = gt_gffs
+    cwpair_low_memory = True if args.low_memory is None else bool(args.low_memory)
     if not args.skip_cwpair:
         cw_dir = out_root / "cwpair"
         cw_dir.mkdir(parents=True, exist_ok=True)
@@ -655,6 +869,7 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
                 fmt="gff",
                 plot_format=args.plot_format,
                 generate_plots=not args.no_plots,
+                low_memory=cwpair_low_memory,
             )
             all_stats.extend(stats)
             if stats:
@@ -669,6 +884,22 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
         rm_dir = out_root / "repmatch"
         rm_dir.mkdir(parents=True, exist_ok=True)
         num_req = min(args.repmatch_replicates, len(repmatch_inputs))
+
+        if args.low_memory is None:
+            rm_est = estimate_repmatch_resources(
+                repmatch_inputs,
+                low_memory=None,
+                method=args.repmatch_method,
+            )
+            rm_low_memory = rm_est.estimated_peaks >= 1_000_000
+            if rm_low_memory:
+                logger.info(
+                    "Auto-enabling --low-memory for Stage 3 [repmatch] (%d total input peaks >= 1,000,000).",
+                    rm_est.estimated_peaks,
+                )
+        else:
+            rm_low_memory = bool(args.low_memory)
+
         results = process_repmatch_files(
             repmatch_inputs,
             output_dir=rm_dir,
@@ -682,18 +913,21 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             plot_format=args.plot_format,
             strand_aware=args.strand_aware,
             generate_plots=not args.no_plots,
+            low_memory=rm_low_memory,
         )
         for res in results:
+            n_groups, n_orphans = _repmatch_counts(res)
             logger.info(
                 "Stage 3 [repmatch %s]: %d matched groups, %d orphans -> %s",
                 res.method,
-                len(res.groups),
-                len(res.orphans),
+                n_groups,
+                n_orphans,
                 rm_dir,
             )
     elif not args.skip_repmatch and len(repmatch_inputs) < 2:
         logger.info("Skipping Stage 3 [repmatch]: fewer than 2 input replicates provided.")
 
+    _log_peak_rss(args.verbose)
     return 0
 
 
@@ -753,7 +987,12 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
         help="End-to-end BAM/IDX -> GeneTrack -> optional CWPair -> optional RepMatch workflow.",
     )
     p_pipe.add_argument("inputs", nargs="+", help="One or more replicate BAM/IDX/GFF/BED files.")
-    p_pipe.add_argument("-o", "--output-dir", required=True, help="Root output directory.")
+    p_pipe.add_argument(
+        "-o",
+        "--output-dir",
+        default=None,
+        help="Root output directory (required unless --estimate-resources is specified).",
+    )
     # GeneTrack options
     p_pipe.add_argument("-s", "--sigma", type=float, default=5.0)
     p_pipe.add_argument("-e", "--exclusion", type=int, default=20)
@@ -790,6 +1029,20 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     # Shared output options
     p_pipe.add_argument("-p", "--plot-format", choices=["png", "pdf", "svg"], default="pdf")
     p_pipe.add_argument("--no-plots", action="store_true")
+    p_pipe.add_argument(
+        "--low-memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Control compact low-memory backends across CWPair (default: enabled) and RepMatch "
+            "(auto-enables at >= 1,000,000 total peaks unless --no-low-memory is set)."
+        ),
+    )
+    p_pipe.add_argument(
+        "--estimate-resources",
+        action="store_true",
+        help="Print estimated peak RAM for pipeline stages and exit 0 without running computation.",
+    )
     p_pipe.add_argument("-v", "--verbose", action="store_true")
     p_pipe.add_argument("-q", "--quiet", action="store_true")
     p_pipe.set_defaults(func=_run_pipeline_args)

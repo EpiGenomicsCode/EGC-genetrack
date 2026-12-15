@@ -4,6 +4,7 @@ from .caller import (
     build_gaussian_kernel,
     call_peaks_chromosome,
     call_peaks_file,
+    stream_peaks_file,
 )
 from .convert import convert_genetrack_to_repmatch_gff
 from .cwpair import (
@@ -14,6 +15,8 @@ from .cwpair import (
     write_cwpair_statistics,
 )
 from .io import (
+    PeakStreamWriter,
+    ScIdxStreamWriter,
     iter_bam_chromosomes,
     iter_reads_chromosomes,
     natural_chrom_key,
@@ -37,6 +40,16 @@ from .repmatch import (
     parse_replicate_file,
     process_repmatch_files,
 )
+from .resources import (
+    ResourceEstimate,
+    count_peak_records_fast,
+    detect_system_ram_bytes,
+    estimate_cwpair_resources,
+    estimate_genetrack_resources,
+    estimate_repmatch_resources,
+    format_resource_report,
+    get_current_max_rss_mb,
+)
 
 __version__ = "3.0.0"
 
@@ -54,6 +67,8 @@ __all__ = [
     "natural_chrom_key",
     "iter_bam_chromosomes",
     "iter_reads_chromosomes",
+    "PeakStreamWriter",
+    "ScIdxStreamWriter",
     "write_scidx",
     "read_called_peaks",
     "write_called_peaks",
@@ -62,6 +77,7 @@ __all__ = [
     "build_gaussian_kernel",
     "call_peaks_chromosome",
     "call_peaks_file",
+    "stream_peaks_file",
     # CWPair peak pairing
     "compute_perc95",
     "parse_peak_file",
@@ -73,6 +89,15 @@ __all__ = [
     "parse_replicate_file",
     "match_replicates",
     "process_repmatch_files",
+    # Resource estimation & memory profiling
+    "ResourceEstimate",
+    "detect_system_ram_bytes",
+    "get_current_max_rss_mb",
+    "count_peak_records_fast",
+    "estimate_genetrack_resources",
+    "estimate_cwpair_resources",
+    "estimate_repmatch_resources",
+    "format_resource_report",
     # Conversion
     "convert_genetrack_to_repmatch_gff",
 ]

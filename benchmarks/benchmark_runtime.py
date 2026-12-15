@@ -29,9 +29,13 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from genetrack import (  # noqa: E402
     ReplicatePeak,
     call_peaks_file,
+    get_current_max_rss_mb,
     iter_bam_chromosomes,
     match_replicates,
     pair_peaks,
+    process_cwpair_file,
+    process_repmatch_files,
+    stream_peaks_file,
 )
 
 SAMTOOLS = shutil.which("samtools") or "/opt/homebrew/bin/samtools"
@@ -267,11 +271,160 @@ def run_benchmark(*, skip_legacy: bool = False) -> dict[str, float]:
                 f"\nSpeedup vs legacy genetrack_v2.py: "
                 f"{speedup_idx:.1f}x (.idx -> .idx), {speedup_bam:.1f}x (direct .bam 4T vs legacy .idx)"
             )
+        peak_rss_mb = get_current_max_rss_mb()
+        timings["peak_rss_mb"] = peak_rss_mb
+        print(f"Peak process RSS (benchmark): {peak_rss_mb:.1f} MB")
         return timings
+
+
+def _run_subprocess_profile(code: str, label: str) -> tuple[float, float, str]:
+    """Run an isolated subprocess so each stage's true max RSS is measured cleanly."""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lines = [ln.strip() for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    summary_line = lines[-1] if lines else ""
+    elapsed = 0.0
+    rss_mb = 0.0
+    for token in summary_line.split("|"):
+        tok = token.strip()
+        if tok.startswith("elapsed="):
+            elapsed = float(tok.split("=", 1)[1].rstrip("s"))
+        elif tok.startswith("max_rss="):
+            rss_mb = float(tok.split("=", 1)[1].replace("MB", "").strip())
+    print(f"[{label}] {summary_line}")
+    return elapsed, rss_mb, summary_line
+
+
+def run_mammalian_memory_benchmark() -> dict[str, float]:
+    """Profile mammalian-scale peak RSS in isolated subprocesses across all 3 stages:
+    1. Ultra-dense 249 Mb chr1 (~9.96M unique positions -> 9.96M peaks) via stream_peaks_file
+    2. 500,000-peak CWPair streaming run (low_memory=True)
+    3. Multi-replicate RepMatch run (6 x 500,000 = 3,000,000 peaks, low_memory=True)
+
+    Synthetic input files are generated in the parent process so each subprocess's
+    max RSS reflects only the tool under test, not fixture generation.
+    """
+    src_path = str(REPO_ROOT / "src")
+    results: dict[str, float] = {}
+
+    print("Running mammalian-scale memory profile (isolated subprocess per stage)...")
+
+    with tempfile.TemporaryDirectory(prefix="egc_genetrack_mem_") as tmp:
+        tmp_p = Path(tmp)
+
+        # Stage 1 fixture: 9,960,000 unique positions spaced 25 bp apart across 249 Mb
+        idx_path = tmp_p / "dense_chr1.scidx"
+        out_gff = tmp_p / "dense_chr1.gff"
+        with idx_path.open("w", encoding="utf-8") as fh:
+            fh.write("chrom\tindex\tforward\treverse\tvalue\n")
+            batch_n = 100_000
+            for start_i in range(0, 9_960_000, batch_n):
+                end_i = min(9_960_000, start_i + batch_n)
+                fh.writelines(
+                    f"chr1\t{100 + i * 25}\t5\t0\t5\n" for i in range(start_i, end_i)
+                )
+
+        stage1_code = f"""
+import sys, time
+sys.path.insert(0, {src_path!r})
+from genetrack import stream_peaks_file, get_current_max_rss_mb
+
+t0 = time.perf_counter()
+_, n_peaks = stream_peaks_file({str(idx_path)!r}, output_path={str(out_gff)!r}, sigma=5.0, exclusion=20, min_reads=1.0)
+elapsed = time.perf_counter() - t0
+rss = get_current_max_rss_mb()
+print(f"peaks={{n_peaks:,}} | elapsed={{elapsed:.2f}}s | max_rss={{rss:.1f}} MB")
+"""
+        t1, rss1, _ = _run_subprocess_profile(stage1_code, "1/3 genetrack stream_peaks_file (249 Mb chr1)")
+        results["genetrack_chr1_s"] = t1
+        results["genetrack_chr1_rss_mb"] = rss1
+        idx_path.unlink(missing_ok=True)
+        out_gff.unlink(missing_ok=True)
+
+        # Stage 2 fixture: 500,000 strand peaks (250k Watson + 250k Crick)
+        cw_in_gff = tmp_p / "peaks_500k.gff"
+        cw_out_dir = tmp_p / "cw_out"
+        with cw_in_gff.open("w", encoding="utf-8") as fh:
+            batch: list[str] = []
+            for i in range(250_000):
+                base = 1000 + i * 200
+                batch.append(f"chr1\tgenetrack\t.\t{base - 10}\t{base + 10}\t25.0\t+\t.\tstddev=1.5\n")
+                batch.append(f"chr1\tgenetrack\t.\t{base + 25}\t{base + 45}\t25.0\t-\t.\tstddev=1.5\n")
+                if len(batch) >= 50_000:
+                    fh.writelines(batch)
+                    batch.clear()
+            if batch:
+                fh.writelines(batch)
+
+        stage2_code = f"""
+import sys, time
+sys.path.insert(0, {src_path!r})
+from genetrack import process_cwpair_file, get_current_max_rss_mb
+
+t0 = time.perf_counter()
+stats = process_cwpair_file({str(cw_in_gff)!r}, output_dir={str(cw_out_dir)!r}, method="mode", up_distance=50, down_distance=100, binsize=1, generate_plots=False, low_memory=True)
+elapsed = time.perf_counter() - t0
+rss = get_current_max_rss_mb()
+print(f"pairs={{stats[0]['num_pairs']:,}} | mode={{stats[0]['final_mode']}} | elapsed={{elapsed:.2f}}s | max_rss={{rss:.1f}} MB")
+"""
+        t2, rss2, _ = _run_subprocess_profile(stage2_code, "2/3 cwpair low_memory (500k strand peaks)")
+        results["cwpair_500k_s"] = t2
+        results["cwpair_500k_rss_mb"] = rss2
+        cw_in_gff.unlink(missing_ok=True)
+        shutil.rmtree(cw_out_dir, ignore_errors=True)
+
+        # Stage 3 fixture: 6 replicates x 500,000 peaks = 3,000,000 total peaks
+        rep_files: list[str] = []
+        rm_out_dir = tmp_p / "rm_out"
+        for r in range(1, 7):
+            fp = tmp_p / f"rep{r}.gff"
+            shift = (r - 3) * 2
+            with fp.open("w", encoding="utf-8") as fh:
+                batch = []
+                for i in range(500_000):
+                    pos = 1000 + i * 200 + shift
+                    batch.append(f"chr1\tcwpair\t.\t{pos}\t{pos + 1}\t{40 + r}.0\t.\t.\tcw_distance=35\n")
+                    if len(batch) >= 50_000:
+                        fh.writelines(batch)
+                        batch.clear()
+                if batch:
+                    fh.writelines(batch)
+            rep_files.append(str(fp))
+
+        stage3_code = f"""
+import sys, time
+sys.path.insert(0, {src_path!r})
+from genetrack import process_repmatch_files, get_current_max_rss_mb
+
+t0 = time.perf_counter()
+res = process_repmatch_files({rep_files!r}, output_dir={str(rm_out_dir)!r}, method="closest", distance=50, num_required=2, generate_plots=False, low_memory=True)
+elapsed = time.perf_counter() - t0
+rss = get_current_max_rss_mb()
+hist = res[0].replicate_count_hist
+n_groups = sum(v for k, v in hist.items() if k >= 2)
+n_orphans = hist.get(1, 0)
+print(f"groups={{n_groups:,}} | orphans={{n_orphans:,}} | elapsed={{elapsed:.2f}}s | max_rss={{rss:.1f}} MB")
+"""
+        t3, rss3, _ = _run_subprocess_profile(stage3_code, "3/3 repmatch --low-memory (6 x 500k = 3M peaks)")
+        results["repmatch_3m_s"] = t3
+        results["repmatch_3m_rss_mb"] = rss3
+    return results
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run 5M-read GeneTrack/CWPair/RepMatch benchmark.")
     parser.add_argument("--skip-legacy", action="store_true", help="Skip running legacy/genetrack_v2.py.")
+    parser.add_argument(
+        "--mammalian-memory",
+        action="store_true",
+        help="Run mammalian-scale memory profile (249 Mb chr1 streaming, 500k cwpair, 6x500k repmatch).",
+    )
     cli_args = parser.parse_args()
-    run_benchmark(skip_legacy=cli_args.skip_legacy)
+    if cli_args.mammalian_memory:
+        run_mammalian_memory_benchmark()
+    else:
+        run_benchmark(skip_legacy=cli_args.skip_legacy)
