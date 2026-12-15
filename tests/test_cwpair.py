@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import csv
+import gc
 import gzip
 import time
+import tracemalloc
 import warnings
 from pathlib import Path
 
 import pytest
 
+import genetrack.cwpair as cwpair_mod
 from genetrack.cwpair import (
     FrequencyDistribution,
     natural_chrom_key,
@@ -713,3 +716,417 @@ def test_performance_50000_peaks_under_1s() -> None:
     assert res.preview_mode == 35
     assert res.final_mode == 35
     assert elapsed < 1.0, f"50,000 peaks took {elapsed:.3f}s (expected < 1.0s)"
+
+
+# ---------------------------------------------------------------------------
+# 9. Low-Memory Columnar Backend Parity & 500,000-Peak Speed/Memory Tests
+# ---------------------------------------------------------------------------
+
+
+def _read_text_maybe_gz(path: Path) -> str:
+    if path.name.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            return fh.read()
+    return path.read_text(encoding="utf-8")
+
+
+def _assert_cwpair_outputs_identical(stats_lo: list[dict], stats_hi: list[dict]) -> None:
+    """Assert 100% byte-identical S_, D_, O_, statistics.txt, and stat metadata."""
+    assert len(stats_lo) == len(stats_hi)
+    comparable_keys = (
+        "fname",
+        "method",
+        "final_mode",
+        "preview_mode",
+        "perc95",
+        "paired",
+        "orphans",
+        "num_pairs",
+        "paired_peaks",
+        "orphan_peaks",
+        "total_peaks",
+        "paired_fraction",
+        "up_distance",
+        "down_distance",
+        "binsize",
+        "threshold",
+    )
+    for lo, hi in zip(stats_lo, stats_hi):
+        for key in comparable_keys:
+            assert lo[key] == hi[key], f"Mismatch for {key}: {lo[key]!r} != {hi[key]!r}"
+            assert type(lo[key]) is type(hi[key]), (
+                f"Type mismatch for {key}: {type(lo[key])} != {type(hi[key])}"
+            )
+        for file_key in ("summary_file", "detail_file", "orphan_file", "stats_path"):
+            p_lo = Path(lo[file_key])
+            p_hi = Path(hi[file_key])
+            assert p_lo.name == p_hi.name
+            assert _read_text_maybe_gz(p_lo) == _read_text_maybe_gz(p_hi), (
+                f"Content mismatch in {file_key} ({p_lo.name})"
+            )
+
+
+def _complex_parity_peaks() -> list[CalledPeak]:
+    """Rich multi-chromosome dataset exercising every tie-breaker and edge case."""
+    return [
+        # chr10: mode anchors (cw_dist = +35), odd start+end, and score ties
+        _mk_peak("chr10", "+", 90, 110, 50.0),      # mid=100
+        _mk_peak("chr10", "-", 125, 145, 45.0),    # mid=135 (d=+35, sum=95)
+        _mk_peak("chr10", "+", 490, 511, 60.0),    # mid=500 (odd start+end)
+        _mk_peak("chr10", "-", 525, 546, 35.0),    # mid=535 (odd start+end, d=+35, sum=95)
+        _mk_peak("chr10", "+", 990, 1010, 80.0),   # mid=1000
+        _mk_peak("chr10", "-", 1025, 1045, 15.0),  # mid=1035 (d=+35, sum=95)
+        # Unstranded peak (must be ignored identically in both paths)
+        _mk_peak("chr10", ".", 1200, 1220, 999.0),
+        # chr2: duplicate Crick midpoints, negative vs positive closest, largest ties
+        _mk_peak("chr2", "+", 190, 210, 100.0),    # mid=200 (stronger Watson matches first)
+        _mk_peak("chr2", "+", 195, 215, 50.0),     # mid=205
+        _mk_peak("chr2", "-", 185, 205, 80.0),     # mid=195 (d=-5 for w=200, d=-10 for w=205)
+        _mk_peak("chr2", "-", 200, 220, 40.0),     # mid=210 (d=+10 for w=200, d=+5 for w=205)
+        _mk_peak("chr2", "-", 225, 245, 20.0),     # mid=235 (dup mid=235, smaller val)
+        _mk_peak("chr2", "-", 220, 250, 90.0),     # mid=235 (dup mid=235, larger val)
+        _mk_peak("chr2", "-", 270, 290, 90.0),     # mid=280 (tie in val=90, larger |d|)
+        # Tied |d| with +d vs -d for largest tie-breaker (w=1000, c1=980 d=-20, c2=1020 d=+20)
+        _mk_peak("chr2", "+", 990, 1010, 75.0),
+        _mk_peak("chr2", "-", 970, 990, 60.0),
+        _mk_peak("chr2", "-", 1010, 1030, 60.0),
+        # Only negative candidates for closest (-30 vs -5, equal val tie)
+        _mk_peak("chr2", "+", 1990, 2010, 40.0),
+        _mk_peak("chr2", "-", 1960, 1980, 90.0),
+        _mk_peak("chr2", "-", 1985, 2005, 30.0),
+        # Odd last Crick peak on chr2
+        _mk_peak("chr2", "+", 2990, 3010, 25.0),
+        _mk_peak("chr2", "-", 3025, 3046, 25.0),
+        # chrX: tie in mode distance |d - 35| = 5 (d=30 vs d=40) broken by higher Crick val
+        _mk_peak("chrX", "+", 490, 510, 55.0),     # mid=500
+        _mk_peak("chrX", "-", 520, 540, 25.0),     # mid=530 (d=+30, |d-35|=5)
+        _mk_peak("chrX", "-", 530, 550, 40.0),     # mid=540 (d=+40, |d-35|=5, higher val)
+        # chr1: same pair score (95.0) as chr10 to test stable score tie-breaking
+        _mk_peak("chr1", "+", 90, 110, 50.0),
+        _mk_peak("chr1", "-", 125, 145, 45.0),
+        _mk_peak("chr1", "+", 5000, 5020, 12.0),   # orphan Watson
+        # chrM: Watson-only chrom (all orphans)
+        _mk_peak("chrM", "+", 100, 120, 30.0),
+        _mk_peak("chrM", "+", 100, 120, 10.0),     # duplicate orphan coords
+        # chrY: Crick-only chrom (all orphans)
+        _mk_peak("chrY", "-", 300, 320, 22.0),
+    ]
+
+
+def _write_gff_peaks(path: Path, peaks: list[CalledPeak], *, gz: bool = False) -> None:
+    lines = [
+        f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{p.value}\t{p.strand}\t.\tstddev=1.0"
+        for p in peaks
+    ]
+    text = "\n".join(lines) + "\n"
+    if gz:
+        with gzip.open(path, "wt", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize("method", ["mode", "closest", "largest", "all"])
+@pytest.mark.parametrize("fmt", ["gff", "txt"])
+def test_low_memory_parity_methods_and_formats(
+    tmp_path: Path, method: str, fmt: str
+) -> None:
+    gff = tmp_path / "complex.gff"
+    _write_gff_peaks(gff, _complex_parity_peaks())
+
+    stats_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"lo_{method}_{fmt}",
+        method=method,
+        fmt=fmt,
+        generate_plots=False,
+        low_memory=True,
+    )
+    stats_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"hi_{method}_{fmt}",
+        method=method,
+        fmt=fmt,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(stats_lo, stats_hi)
+
+
+@pytest.mark.parametrize("sort_chrom", ["asc", "desc", "none"])
+@pytest.mark.parametrize("sort_score", ["asc", "desc", "none"])
+def test_low_memory_parity_all_sort_combinations(
+    tmp_path: Path, sort_chrom: str, sort_score: str
+) -> None:
+    gff = tmp_path / "sort_parity.gff"
+    _write_gff_peaks(gff, _complex_parity_peaks())
+
+    stats_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"lo_{sort_chrom}_{sort_score}",
+        method="mode",
+        fmt="gff",
+        sort_chrom=sort_chrom,
+        sort_score=sort_score,
+        generate_plots=False,
+        low_memory=True,
+    )
+    stats_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"hi_{sort_chrom}_{sort_score}",
+        method="mode",
+        fmt="gff",
+        sort_chrom=sort_chrom,
+        sort_score=sort_score,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(stats_lo, stats_hi)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 0.25, 40.0, 10_000.0])
+@pytest.mark.parametrize("binsize", [1, 10])
+def test_low_memory_parity_thresholds_and_binsize(
+    tmp_path: Path, threshold: float, binsize: int
+) -> None:
+    gff = tmp_path / "thresh_bin.gff"
+    _write_gff_peaks(gff, _complex_parity_peaks())
+
+    stats_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"lo_{threshold}_{binsize}",
+        method="all",
+        threshold=threshold,
+        binsize=binsize,
+        fmt="txt",
+        generate_plots=False,
+        low_memory=True,
+    )
+    stats_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"hi_{threshold}_{binsize}",
+        method="all",
+        threshold=threshold,
+        binsize=binsize,
+        fmt="txt",
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(stats_lo, stats_hi)
+
+
+def test_low_memory_parity_gzip_txt_bed_and_empty_inputs(tmp_path: Path) -> None:
+    peaks = _complex_parity_peaks()
+
+    # 1) Gzipped GFF input + gzipped outputs
+    gz_in = tmp_path / "sample.multi.gff.gz"
+    _write_gff_peaks(gz_in, peaks, gz=True)
+    for fmt in ("gff", "txt"):
+        st_lo = process_cwpair_file(
+            gz_in,
+            output_dir=tmp_path / f"gz_lo_{fmt}",
+            method="all",
+            fmt=fmt,
+            gzip_output=True,
+            generate_plots=False,
+            low_memory=True,
+        )
+        st_hi = process_cwpair_file(
+            gz_in,
+            output_dir=tmp_path / f"gz_hi_{fmt}",
+            method="all",
+            fmt=fmt,
+            gzip_output=True,
+            generate_plots=False,
+            low_memory=False,
+        )
+        _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+    # 2) Headered & commented 5-col TXT input
+    txt_in = tmp_path / "peaks.txt"
+    txt_lines = ["# comment", "chrom\tstrand\tstart\tend\tvalue"] + [
+        f"{p.chrom}\t{p.strand}\t{p.start}\t{p.end}\t{p.value}" for p in peaks
+    ]
+    txt_in.write_text("\n".join(txt_lines) + "\n", encoding="utf-8")
+    _assert_cwpair_outputs_identical(
+        process_cwpair_file(
+            txt_in, output_dir=tmp_path / "txt_lo", method="all", generate_plots=False, low_memory=True
+        ),
+        process_cwpair_file(
+            txt_in, output_dir=tmp_path / "txt_hi", method="all", generate_plots=False, low_memory=False
+        ),
+    )
+
+    # 3) 6-col BED input with track/browser headers
+    bed_in = tmp_path / "peaks.bed"
+    bed_lines = ["browser position chr1:1-1000", "track name=test"] + [
+        f"{p.chrom}\t{p.start - 1}\t{p.end}\tpeak_{i}\t{p.value}\t{p.strand}"
+        for i, p in enumerate(peaks)
+    ]
+    bed_in.write_text("\n".join(bed_lines) + "\n", encoding="utf-8")
+    _assert_cwpair_outputs_identical(
+        process_cwpair_file(
+            bed_in, output_dir=tmp_path / "bed_lo", method="all", generate_plots=False, low_memory=True
+        ),
+        process_cwpair_file(
+            bed_in, output_dir=tmp_path / "bed_hi", method="all", generate_plots=False, low_memory=False
+        ),
+    )
+
+    # 4) Empty file and no-pairs-in-window file
+    empty_in = tmp_path / "empty.gff"
+    empty_in.write_text("# header only\n\n", encoding="utf-8")
+    for fmt in ("gff", "txt"):
+        _assert_cwpair_outputs_identical(
+            process_cwpair_file(
+                empty_in,
+                output_dir=tmp_path / f"empty_lo_{fmt}",
+                method="all",
+                fmt=fmt,
+                sort_score="desc",
+                generate_plots=False,
+                low_memory=True,
+            ),
+            process_cwpair_file(
+                empty_in,
+                output_dir=tmp_path / f"empty_hi_{fmt}",
+                method="all",
+                fmt=fmt,
+                sort_score="desc",
+                generate_plots=False,
+                low_memory=False,
+            ),
+        )
+
+    far_in = tmp_path / "far.gff"
+    far_in.write_text(
+        "chr1\tgenetrack\t.\t100\t120\t50.0\t+\t.\t.\n"
+        "chr1\tgenetrack\t.\t9000\t9020\t45.0\t-\t.\t.\n",
+        encoding="utf-8",
+    )
+    _assert_cwpair_outputs_identical(
+        process_cwpair_file(
+            far_in, output_dir=tmp_path / "far_lo", method="all", generate_plots=False, low_memory=True
+        ),
+        process_cwpair_file(
+            far_in, output_dir=tmp_path / "far_hi", method="all", generate_plots=False, low_memory=False
+        ),
+    )
+
+
+def test_low_memory_numpy_fallback_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pure-NumPy/Python fallback (without Numba) must match pair_peaks identically."""
+    gff = tmp_path / "fallback.gff"
+    _write_gff_peaks(gff, _complex_parity_peaks())
+
+    stats_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "fb_hi",
+        method="all",
+        binsize=10,
+        sort_chrom="desc",
+        sort_score="desc",
+        generate_plots=False,
+        low_memory=False,
+    )
+
+    monkeypatch.setattr(cwpair_mod, "_HAS_NUMBA", False)
+    stats_fb = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "fb_lo",
+        method="all",
+        binsize=10,
+        sort_chrom="desc",
+        sort_score="desc",
+        generate_plots=False,
+        low_memory=True,
+    )
+    _assert_cwpair_outputs_identical(stats_fb, stats_hi)
+
+
+def test_low_memory_500000_peaks_speed_and_ram(tmp_path: Path) -> None:
+    """500,000 peaks must run in < 2.0s and low RAM with low_memory=True."""
+    # Warm up JIT kernels on a tiny 2-peak file so timing reflects runtime, not cold compile
+    warmup_gff = tmp_path / "warmup.gff"
+    warmup_gff.write_text(
+        "chr1\tgenetrack\t.\t90\t110\t50.0\t+\t.\t.\n"
+        "chr1\tgenetrack\t.\t125\t145\t45.0\t-\t.\t.\n",
+        encoding="utf-8",
+    )
+    process_cwpair_file(
+        warmup_gff,
+        output_dir=tmp_path / "warmup_out",
+        method="mode",
+        generate_plots=False,
+        low_memory=True,
+    )
+
+    # Generate 500,000 peaks: 10 chromosomes x 25,000 Watson + 25,000 Crick
+    big_gff = tmp_path / "peaks_500k.gff"
+    with open(big_gff, "w", encoding="utf-8") as fh:
+        for c_idx in range(1, 11):
+            chrom = f"chr{c_idx}"
+            chunk: list[str] = []
+            for i in range(25_000):
+                base = (i + 1) * 200
+                val = float((i % 100) + 10)
+                chunk.append(
+                    f"{chrom}\tgenetrack\t.\t{base - 10}\t{base + 10}\t{val}\t+\t.\t.\n"
+                    f"{chrom}\tgenetrack\t.\t{base + 25}\t{base + 45}\t{val}\t-\t.\t.\n"
+                )
+                if len(chunk) >= 5000:
+                    fh.write("".join(chunk))
+                    chunk.clear()
+            if chunk:
+                fh.write("".join(chunk))
+
+    out_dir = tmp_path / "out_500k"
+    gc.collect()
+    # 1) Measure wall-clock runtime without tracemalloc instrumentation overhead
+    t0 = time.perf_counter()
+    stats = process_cwpair_file(
+        big_gff,
+        output_dir=out_dir,
+        method="mode",
+        up_distance=50,
+        down_distance=100,
+        generate_plots=False,
+        low_memory=True,
+    )
+    elapsed = time.perf_counter() - t0
+
+    assert len(stats) == 1
+    st = stats[0]
+    assert st["num_pairs"] == 250_000
+    assert st["paired"] == 500_000
+    assert st["orphans"] == 0
+    assert st["preview_mode"] == 35
+    assert st["final_mode"] == 35
+    assert Path(st["summary_file"]).exists()
+    assert Path(st["detail_file"]).exists()
+    assert Path(st["orphan_file"]).exists()
+    assert (out_dir / "statistics.txt").exists()
+    assert elapsed < 2.0, f"500,000 peaks took {elapsed:.3f}s (expected < 2.0s)"
+
+    # 2) Measure peak traced RAM on the full 500,000-peak dataset
+    gc.collect()
+    tracemalloc.start()
+    try:
+        stats_mem = process_cwpair_file(
+            big_gff,
+            output_dir=tmp_path / "out_500k_mem",
+            method="mode",
+            up_distance=50,
+            down_distance=100,
+            generate_plots=False,
+            low_memory=True,
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert stats_mem[0]["num_pairs"] == 250_000
+    peak_mb = peak_bytes / (1024 * 1024)
+    assert peak_mb < 60.0, f"500,000 peaks peaked at {peak_mb:.1f} MiB traced RAM (expected < 60 MiB)"
