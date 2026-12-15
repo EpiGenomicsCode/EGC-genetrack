@@ -687,3 +687,582 @@ def test_convert_empty_and_header_only_gff(tmp_path: Path) -> None:
     assert convert_genetrack_to_repmatch_gff(src, dst, fragment_size=50) == 0
     assert dst.read_text(encoding="utf-8") == ""
 
+
+# ---------------------------------------------------------------------------
+# 6. Byte-for-byte parity tests: low_memory=True vs low_memory=False
+# ---------------------------------------------------------------------------
+
+
+def _assert_repmatch_dirs_byte_identical(
+    dir_a: Path,
+    dir_b: Path,
+    *,
+    fmt: str = "gff",
+    methods: tuple[str, ...] = (),
+) -> None:
+    summary_name = "summary.gff" if fmt in {"gff", "gff3"} else "summary.txt"
+    expected_files = ("key.txt", summary_name, "detail.txt", "orphan.txt")
+    subdirs = [Path(m) for m in methods] if methods else [Path(".")]
+    for sub in subdirs:
+        for fname in expected_files:
+            pa = dir_a / sub / fname
+            pb = dir_b / sub / fname
+            assert pa.is_file(), f"Missing {pa}"
+            assert pb.is_file(), f"Missing {pb}"
+            assert pa.read_bytes() == pb.read_bytes(), (
+                f"Byte mismatch in {sub / fname}:\n"
+                f"--- standard ---\n{pa.read_text(encoding='utf-8')[:600]}\n"
+                f"--- low_memory ---\n{pb.read_text(encoding='utf-8')[:600]}"
+            )
+
+
+def _assert_result_metadata_parity(
+    std_results: list[RepMatchResult],
+    low_results: list[RepMatchResult],
+) -> None:
+    assert len(std_results) == len(low_results)
+    for std, low in zip(std_results, low_results, strict=True):
+        assert low.method == std.method
+        assert low.groups == []
+        assert low.orphans == []
+        assert low.replicate_files == std.replicate_files
+        assert low.replicate_count_hist == std.replicate_count_hist
+        assert low.global_median == pytest.approx(std.global_median)
+        assert low.global_median_distance == pytest.approx(std.global_median_distance)
+        assert set(low.replicate_medians.keys()) == set(std.replicate_medians.keys())
+        for k, v in std.replicate_medians.items():
+            assert low.replicate_medians[k] == pytest.approx(v)
+        assert sum(v for k, v in low.replicate_count_hist.items() if k >= 2) == len(std.groups)
+        assert low.replicate_count_hist.get(1, 0) == len(std.orphans)
+
+
+@pytest.mark.parametrize("method", ["closest", "largest", "all"])
+@pytest.mark.parametrize("fmt", ["gff", "txt"])
+def test_low_memory_parity_2rep_3rep_partial_and_distance_step(
+    tmp_path: Path, method: str, fmt: str
+) -> None:
+    r1 = tmp_path / "rep1.gff"
+    r2 = tmp_path / "rep2.gff"
+    r3 = tmp_path / "rep3.gff"
+    _write_cwpair_gff(
+        r1,
+        [
+            ("chr10", 100, 80.0, 34),
+            ("chr1", 100, 120.0, 30),
+            ("chr1", 500, 60.0, 28),
+            ("chr1", 900, 45.0, 32),
+            ("chr2", 200, 25.0, 35),
+            ("chrX", 400, 99.0, 40),
+        ],
+    )
+    _write_cwpair_gff(
+        r2,
+        [
+            ("chr10", 106, 95.0, 36),
+            ("chr1", 105, 30.0, 32),
+            ("chr1", 122, 400.0, 34),
+            ("chr1", 504, 85.0, 30),
+            ("chr1", 1200, 50.0, 38),
+            ("chr2", 225, 65.0, 35),
+        ],
+    )
+    _write_cwpair_gff(
+        r3,
+        [
+            ("chr10", 103, 70.0, 38),
+            ("chr1", 110, 90.0, 31),
+            ("chr1", 525, 110.0, 32),
+            ("chr1", 1205, 55.0, 36),
+            ("chrM", 750, 40.0, 33),
+        ],
+    )
+
+    out_std = tmp_path / f"std_{method}_{fmt}"
+    out_low = tmp_path / f"low_{method}_{fmt}"
+    kwargs = dict(
+        method=method,
+        distance=25,
+        distance_step=10,
+        num_required=2,
+        fmt=fmt,
+        generate_plots=False,
+    )
+    std_res = process_repmatch_files([r1, r2, r3], output_dir=out_std, low_memory=False, **kwargs)
+    low_res = process_repmatch_files([r1, r2, r3], output_dir=out_low, low_memory=True, **kwargs)
+
+    _assert_result_metadata_parity(std_res, low_res)
+    _assert_repmatch_dirs_byte_identical(
+        out_std,
+        out_low,
+        fmt=fmt,
+        methods=("closest", "largest") if method == "all" else (),
+    )
+
+
+def test_low_memory_parity_4rep_duplicate_midpoints_and_num_required_3(tmp_path: Path) -> None:
+    r1 = tmp_path / "r1.gff"
+    r2 = tmp_path / "r2.gff"
+    r3 = tmp_path / "r3.gff"
+    r4 = tmp_path / "r4.gff"
+    _write_cwpair_gff(
+        r1,
+        [
+            ("chr1", 100, 200.0, 30),
+            ("chr1", 100, 50.0, 32),
+            ("chr1", 400, 75.0, 34),
+            ("chr1", 800, 50.0, 30),
+        ],
+    )
+    _write_cwpair_gff(
+        r2,
+        [
+            ("chr1", 100, 180.0, 31),
+            ("chr1", 100, 40.0, 33),
+            ("chr1", 404, 80.0, 35),
+            ("chr1", 805, 55.0, 32),
+        ],
+    )
+    _write_cwpair_gff(
+        r3,
+        [
+            ("chr1", 102, 160.0, 32),
+            ("chr1", 100, 45.0, 34),
+            ("chr1", 409, 90.0, 36),
+        ],
+    )
+    _write_cwpair_gff(
+        r4,
+        [
+            ("chr1", 101, 170.0, 33),
+            ("chr1", 407, 95.0, 37),
+            ("chr1", 1500, 40.0, 36),
+        ],
+    )
+
+    for num_req in (2, 3):
+        out_std = tmp_path / f"std_n{num_req}"
+        out_low = tmp_path / f"low_n{num_req}"
+        std_res = process_repmatch_files(
+            [r1, r2, r3, r4],
+            output_dir=out_std,
+            method="closest",
+            distance=20,
+            distance_step=5,
+            num_required=num_req,
+            generate_plots=False,
+            low_memory=False,
+        )
+        low_res = process_repmatch_files(
+            [r1, r2, r3, r4],
+            output_dir=out_low,
+            method="closest",
+            distance=20,
+            distance_step=5,
+            num_required=num_req,
+            generate_plots=False,
+            low_memory=True,
+        )
+        _assert_result_metadata_parity(std_res, low_res)
+        _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+
+
+@pytest.mark.parametrize("strand_aware", [False, True])
+def test_low_memory_parity_direct_genetrack_gff_and_gz(
+    tmp_path: Path, strand_aware: bool
+) -> None:
+    g1 = tmp_path / "gt1.gff.gz"
+    g2 = tmp_path / "gt2.gff"
+    g3 = tmp_path / "gt3.gff.gz"
+    _write_genetrack_gff(
+        g1,
+        [
+            ("chr1", 90, 110, 200.0, "+"),
+            ("chr1", 92, 112, 50.0, "-"),
+            ("chr1", 290, 310, 80.0, "+"),
+            ("chr2", 190, 210, 60.0, "-"),
+        ],
+        gz=True,
+    )
+    _write_genetrack_gff(
+        g2,
+        [
+            ("chr1", 91, 111, 60.0, "-"),
+            ("chr1", 292, 312, 70.0, "+"),
+            ("chr2", 193, 213, 65.0, "-"),
+        ],
+    )
+    _write_genetrack_gff(
+        g3,
+        [
+            ("chr1", 93, 113, 180.0, "+"),
+            ("chr1", 94, 114, 55.0, "-"),
+            ("chr2", 195, 215, 75.0, "+"),
+        ],
+        gz=True,
+    )
+
+    out_std = tmp_path / f"std_sa_{strand_aware}"
+    out_low = tmp_path / f"low_sa_{strand_aware}"
+    std_res = process_repmatch_files(
+        [g1, g2, g3],
+        output_dir=out_std,
+        method="closest",
+        distance=15,
+        strand_aware=strand_aware,
+        generate_plots=False,
+        low_memory=False,
+    )
+    low_res = process_repmatch_files(
+        [g1, g2, g3],
+        output_dir=out_low,
+        method="closest",
+        distance=15,
+        strand_aware=strand_aware,
+        generate_plots=False,
+        low_memory=True,
+    )
+    _assert_result_metadata_parity(std_res, low_res)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+
+
+def test_low_memory_parity_zero_orphans_zero_groups_and_plots(tmp_path: Path) -> None:
+    # Case A: 0 orphans + PNG plots
+    r1 = tmp_path / "zo1.gff"
+    r2 = tmp_path / "zo2.gff"
+    _write_cwpair_gff(r1, [("chr1", 100, 50.0, 35), ("chr1", 400, 80.0, 35)])
+    _write_cwpair_gff(r2, [("chr1", 102, 55.0, 35), ("chr1", 402, 75.0, 35)])
+
+    out_std = tmp_path / "zo_std"
+    out_low = tmp_path / "zo_low"
+    std_res = process_repmatch_files(
+        [r1, r2], output_dir=out_std, distance=20, plot_format="png", generate_plots=True, low_memory=False
+    )
+    low_res = process_repmatch_files(
+        [r1, r2], output_dir=out_low, distance=20, plot_format="png", generate_plots=True, low_memory=True
+    )
+    _assert_result_metadata_parity(std_res, low_res)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    assert (out_low / "histogram.png").stat().st_size > 0
+    assert (out_low / "combined.png").stat().st_size > 0
+
+    # Case B: 0 matched groups (all orphans)
+    a1 = tmp_path / "zg1.gff"
+    a2 = tmp_path / "zg2.gff"
+    _write_cwpair_gff(a1, [("chr10", 100, 50.0, 35), ("chr2", 100, 50.0, 35)])
+    _write_cwpair_gff(a2, [("chr1", 900, 50.0, 35), ("chrM", 900, 50.0, 35)])
+
+    zg_std = tmp_path / "zg_std"
+    zg_low = tmp_path / "zg_low"
+    std_zg = process_repmatch_files(
+        [a1, a2], output_dir=zg_std, distance=10, generate_plots=False, low_memory=False
+    )
+    low_zg = process_repmatch_files(
+        [a1, a2], output_dir=zg_low, distance=10, generate_plots=False, low_memory=True
+    )
+    _assert_result_metadata_parity(std_zg, low_zg)
+    _assert_repmatch_dirs_byte_identical(zg_std, zg_low, fmt="gff")
+
+
+def test_low_memory_parity_bed6_txt_limits_and_python_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import genetrack.repmatch as repmatch_mod
+
+    b1 = tmp_path / "rep1.bed"
+    b2 = tmp_path / "rep2.txt"
+    b1.write_text(
+        "track name=r1\n"
+        "chr1\t99\t100\tcw_distance=30\t42.0\t+\n"
+        "chr1\t499\t500\tcw_distance=250\t80.0\t+\n",
+        encoding="utf-8",
+    )
+    b2.write_text(
+        "chrom\tstart\tend\tvalue\tcw_distance\n"
+        "chr1\t102\t103\t64.0\t32\n"
+        "chr1\t502\t503\t90.0\t250\n",
+        encoding="utf-8",
+    )
+
+    out_std = tmp_path / "mixed_std"
+    out_nb = tmp_path / "mixed_nb"
+    out_py = tmp_path / "mixed_py"
+
+    std_res = process_repmatch_files(
+        [b1, b2],
+        output_dir=out_std,
+        distance=20,
+        low_limit=0,
+        up_limit=100,
+        generate_plots=False,
+        low_memory=False,
+    )
+    nb_res = process_repmatch_files(
+        [b1, b2],
+        output_dir=out_nb,
+        distance=20,
+        low_limit=0,
+        up_limit=100,
+        generate_plots=False,
+        low_memory=True,
+    )
+    monkeypatch.setattr(repmatch_mod, "_HAS_NUMBA", False)
+    py_res = process_repmatch_files(
+        [b1, b2],
+        output_dir=out_py,
+        distance=20,
+        low_limit=0,
+        up_limit=100,
+        generate_plots=False,
+        low_memory=True,
+    )
+
+    _assert_result_metadata_parity(std_res, nb_res)
+    _assert_result_metadata_parity(std_res, py_res)
+    _assert_repmatch_dirs_byte_identical(out_std, out_nb, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_py, fmt="gff")
+
+
+# ---------------------------------------------------------------------------
+# 7. Resource estimation & communication tests (src/genetrack/resources.py)
+# ---------------------------------------------------------------------------
+
+
+def test_resources_system_detection_and_fast_counter(tmp_path: Path) -> None:
+    from genetrack.resources import (
+        count_peak_records_fast,
+        detect_system_ram_bytes,
+        get_current_max_rss_mb,
+    )
+
+    ram = detect_system_ram_bytes()
+    assert ram is None or ram > 0
+    rss_mb = get_current_max_rss_mb()
+    assert rss_mb > 0.0
+
+    # Plain GFF with comments, blank lines, header, and trailing line without newline
+    gff = tmp_path / "peaks.gff"
+    gff.write_text(
+        "# comment 1\n"
+        "##gff-version 3\n"
+        "\n"
+        "chrom\tsource\tfeat\tstart\tend\tscore\tstrand\tframe\tattrs\n"
+        "chr1\tcwpair\t.\t100\t101\t50.0\t.\t.\tcw_distance=35\n"
+        "# inline comment\n"
+        "\n"
+        "chr1\tcwpair\t.\t200\t201\t60.0\t.\t.\tcw_distance=35\n"
+        "chr1\tcwpair\t.\t300\t301\t70.0\t.\t.\tcw_distance=35",
+        encoding="utf-8",
+    )
+    assert count_peak_records_fast(gff) == 3
+
+    # Gzipped file
+    gff_gz = tmp_path / "peaks.gff.gz"
+    with gzip.open(gff_gz, "wt", encoding="utf-8") as fh:
+        fh.write(gff.read_text(encoding="utf-8") + "\n")
+    assert count_peak_records_fast(gff_gz) == 3
+
+    # Header-only / empty files
+    empty = tmp_path / "empty.gff"
+    empty.write_text("# comment only\n", encoding="utf-8")
+    assert count_peak_records_fast(empty) == 0
+
+    # Multi-chunk plain-text file (> 1 MiB)
+    big_gff = tmp_path / "big.gff"
+    row = "chr1\tcwpair\t.\t100000\t100001\t50.0\t.\t.\tcw_distance=35\n"
+    n_rows = 25_000
+    big_gff.write_text("##gff-version 3\n" + row * n_rows, encoding="utf-8")
+    assert big_gff.stat().st_size > 1024 * 1024
+    assert count_peak_records_fast(big_gff) == n_rows
+
+
+def test_resources_genetrack_and_cwpair_estimators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import genetrack.resources as res_mod
+    from genetrack.resources import (
+        estimate_cwpair_resources,
+        estimate_genetrack_resources,
+        format_resource_report,
+    )
+
+    bam = tmp_path / "sample.bam"
+    bam.write_bytes(b"\x00" * 1024)
+    gt_stream = estimate_genetrack_resources(
+        [bam], streaming=True, system_ram_bytes=16 * 1024**3
+    )
+    assert gt_stream.tool == "genetrack"
+    assert gt_stream.exceeds_safe_ram is False
+    assert gt_stream.system_ram_mb == pytest.approx(16 * 1024.0)
+    assert "streaming" in gt_stream.mode_label.lower()
+
+    # Simulate a huge 10 GB BAM in-memory vs streaming on 8 GB host
+    import stat
+
+    class _FakeStat:
+        st_mode = stat.S_IFREG | 0o644
+        st_size = 10 * 1024**3
+
+    monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: _FakeStat())
+    gt_mem_big = estimate_genetrack_resources(
+        [bam], streaming=False, system_ram_bytes=8 * 1024**3
+    )
+    gt_stream_big = estimate_genetrack_resources(
+        [bam], streaming=True, system_ram_bytes=8 * 1024**3
+    )
+    assert gt_mem_big.estimated_peak_mb > gt_stream_big.estimated_peak_mb
+    assert gt_mem_big.exceeds_safe_ram is True
+    assert len(gt_mem_big.warnings) >= 1
+
+    # CWPair estimator: simulate 10M strand peaks
+    monkeypatch.setattr(res_mod, "count_peak_records_fast", lambda p: 10_000_000)
+    cw_low = estimate_cwpair_resources(
+        [tmp_path / "peaks.gff"],
+        method="mode",
+        sort_score="none",
+        low_memory=True,
+        system_ram_bytes=16 * 1024**3,
+    )
+    cw_std = estimate_cwpair_resources(
+        [tmp_path / "peaks.gff"],
+        method="mode",
+        sort_score="desc",
+        low_memory=False,
+        system_ram_bytes=4 * 1024**3,
+    )
+    assert cw_low.tool == "cwpair"
+    assert cw_low.estimated_peaks == 10_000_000
+    assert cw_low.estimated_peak_mb < cw_std.estimated_peak_mb
+    assert cw_low.exceeds_safe_ram is False
+    assert cw_std.exceeds_safe_ram is True
+    assert any("--low-memory" in t for t in cw_std.tips)
+    report = format_resource_report(cw_std)
+    assert "cwpair" in report
+    assert "WARNING:" in report
+
+
+def test_resources_repmatch_mammalian_10m_x_8_cohort_8gb_vs_64gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import genetrack.resources as res_mod
+    from genetrack.resources import estimate_repmatch_resources, format_resource_report
+
+    fake_reps = [tmp_path / f"S_nuc_rep{i}.gff" for i in range(1, 9)]
+    # 10M nucleosome peaks per sample x 8 replicates = 80,000,000 total peaks
+    monkeypatch.setattr(res_mod, "count_peak_records_fast", lambda p: 10_000_000)
+
+    # Auto mode (low_memory=None) should activate compact mode (>= 1M peaks)
+    est_8gb_auto = estimate_repmatch_resources(
+        fake_reps, low_memory=None, method="closest", system_ram_bytes=8 * 1024**3
+    )
+    est_64gb_auto = estimate_repmatch_resources(
+        fake_reps, low_memory=None, method="closest", system_ram_bytes=64 * 1024**3
+    )
+    est_8gb_full = estimate_repmatch_resources(
+        fake_reps, low_memory=False, method="closest", system_ram_bytes=8 * 1024**3
+    )
+
+    assert est_8gb_auto.tool == "repmatch"
+    assert est_8gb_auto.num_replicates == 8
+    assert est_8gb_auto.estimated_peaks == 80_000_000
+    assert "low-memory" in est_8gb_auto.mode_label.lower()
+
+    # Compact mode (~4.15 GB) is ~10x smaller than full Python-object mode (~40.6 GB)
+    assert 3_500.0 <= est_8gb_auto.estimated_peak_mb <= 5_000.0
+    assert est_8gb_full.estimated_peak_mb > 35_000.0
+    assert est_8gb_full.exceeds_safe_ram is True
+
+    # On an 8 GB host (< 16 GB), extreme 10M x 8 cohort emits warnings + sharding caveat tip
+    assert len(est_8gb_auto.warnings) >= 1
+    assert any("chromosome" in tip.lower() and "median" in tip.lower() for tip in est_8gb_auto.tips)
+    assert any("-F" in tip for tip in est_8gb_auto.tips)
+
+    # On a 64 GB host, compact mode fits comfortably with zero warnings
+    assert est_64gb_auto.exceeds_safe_ram is False
+    assert est_64gb_auto.warnings == []
+
+    # 15M x 10 cohort on 8 GB host exceeds 70% RAM even in compact mode
+    fake_reps_10 = [tmp_path / f"S_nuc_rep{i}.gff" for i in range(1, 11)]
+    monkeypatch.setattr(res_mod, "count_peak_records_fast", lambda p: 15_000_000)
+    est_15m_10_8gb = estimate_repmatch_resources(
+        fake_reps_10, low_memory=True, method="closest", system_ram_bytes=8 * 1024**3
+    )
+    assert est_15m_10_8gb.exceeds_safe_ram is True
+
+    report = format_resource_report(est_8gb_auto)
+    assert "repmatch" in report
+    assert "80,000,000" in report
+    assert "WARNING:" in report
+    assert "Tip:" in report
+
+
+# ---------------------------------------------------------------------------
+# 8. Large-scale 6-replicate x 100k-peak (600,000 peaks) low_memory test
+# ---------------------------------------------------------------------------
+
+
+def test_repmatch_low_memory_6rep_x_100k_speed_and_correctness(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    n_peaks = 100_000
+    n_reps = 6
+    rep_files: list[Path] = []
+    offsets = (0, 2, -2, 4, -3, 1)
+
+    for ri in range(n_reps):
+        p = tmp_path / f"S_rep{ri + 1}.gff"
+        off = offsets[ri]
+        scale_val = 10.0 * (ri + 1)
+        # Split across 2 chromosomes (50k each) for realistic multi-chrom execution
+        lines: list[str] = []
+        half = n_peaks // 2
+        for i in range(1, half + 1):
+            mid = i * 150 + off
+            val = scale_val + (i % 17)
+            lines.append(f"chr1\tcwpair\t.\t{mid}\t{mid + 1}\t{val:.1f}\t.\t.\tcw_distance=35\n")
+        for i in range(1, half + 1):
+            mid = i * 150 + off
+            val = scale_val + (i % 19)
+            lines.append(f"chr2\tcwpair\t.\t{mid}\t{mid + 1}\t{val:.1f}\t.\t.\tcw_distance=35\n")
+        p.write_text("".join(lines), encoding="utf-8")
+        rep_files.append(p)
+
+    out_dir = tmp_path / "out_600k"
+    with caplog.at_level(logging.INFO, logger="genetrack.repmatch"):
+        t0 = time.perf_counter()
+        results = process_repmatch_files(
+            rep_files,
+            output_dir=out_dir,
+            method="closest",
+            distance=20,
+            distance_step=0,
+            num_required=2,
+            generate_plots=False,
+            low_memory=True,
+        )
+        elapsed = time.perf_counter() - t0
+
+    assert len(results) == 1
+    res = results[0]
+    assert res.groups == []
+    assert res.orphans == []
+    assert res.replicate_count_hist[1] == 0
+    assert res.replicate_count_hist[6] == n_peaks
+    assert sum(v for k, v in res.replicate_count_hist.items() if k >= 2) == n_peaks
+    assert res.global_median_distance == pytest.approx(35.0)
+    assert elapsed < 30.0
+
+    # Pre-flight INFO resource report should have been logged (>= 500k peaks)
+    assert any("Resource Estimate [repmatch]" in rec.message for rec in caplog.records)
+
+    # Verify streamed files exist and have exact expected line counts
+    key_text = (out_dir / "key.txt").read_text(encoding="utf-8")
+    assert f"# total_groups\t{n_peaks}\n" in key_text
+    assert "# total_orphans\t0\n" in key_text
+    with (out_dir / "summary.gff").open("r", encoding="utf-8") as fh:
+        assert sum(1 for _ in fh) == n_peaks
+    with (out_dir / "detail.txt").open("r", encoding="utf-8") as fh:
+        assert sum(1 for _ in fh) == n_peaks + 1
+    with (out_dir / "orphan.txt").open("r", encoding="utf-8") as fh:
+        assert sum(1 for _ in fh) == 1
+
+
