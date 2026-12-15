@@ -9,6 +9,7 @@ for multi-threaded decompression / CRAM / SAM and optional `pysam` support.
 
 from __future__ import annotations
 
+from array import array
 from collections import defaultdict
 import gzip
 from pathlib import Path
@@ -131,19 +132,137 @@ def _aggregate_positions(
     else:
         cnt = np.concatenate(cnt_chunks)
 
-    order = np.argsort(pos, kind="stable")
-    arr = pos[order]
-    cnt_sorted = cnt[order]
-    n = arr.size
+    n = pos.size
     if n == 1:
-        return arr, cnt_sorted.astype(np.int64, copy=False)
+        return pos.astype(np.int64, copy=False), cnt.astype(np.int64, copy=False)
+
+    # Fast path when positions are already non-decreasing (avoids argsort + copies)
+    if bool(np.all(pos[1:] >= pos[:-1])):
+        arr = pos
+        cnt_sorted = cnt
+    else:
+        order = np.argsort(pos, kind="stable")
+        arr = pos[order]
+        cnt_sorted = cnt[order]
+
     diff = np.empty(n, dtype=np.bool_)
     diff[0] = True
     diff[1:] = arr[1:] != arr[:-1]
+    if bool(np.all(diff)):
+        return arr.astype(np.int64, copy=False), cnt_sorted.astype(np.int64, copy=False)
     idx = np.flatnonzero(diff)
     uniq_pos = arr[idx]
     uniq_cnt = np.add.reduceat(cnt_sorted, idx).astype(np.int64, copy=False)
     return uniq_pos, uniq_cnt
+
+
+def _append_compacted(
+    cpos: list[NDArray[np.int64]],
+    ccnt: list[NDArray[np.int64]],
+    up: NDArray[np.int64],
+    uc: NDArray[np.int64],
+    compact_threshold: int,
+) -> None:
+    """Append a sorted unique `(up, uc)` chunk, keeping memory bounded."""
+    if up.size == 0:
+        return
+    if not cpos:
+        cpos.append(up)
+        ccnt.append(uc)
+        return
+
+    # Strictly increasing non-overlapping chunk (common for sorted inputs)
+    if cpos[-1][-1] < up[0]:
+        cpos.append(up)
+        ccnt.append(uc)
+        return
+
+    # Small boundary-only overlap (e.g. coordinate-sorted BAM reverse reads)
+    if len(cpos) == 1 or cpos[-2][-1] < up[0]:
+        prev_p = cpos[-1]
+        prev_c = ccnt[-1]
+        cut = int(np.searchsorted(prev_p, up[0], side="left"))
+        if cut > 0:
+            mp, mc = _aggregate_positions(
+                [prev_p[cut:], up],
+                [prev_c[cut:], uc],
+            )
+            if prev_p.size - cut > 4096:
+                cpos[-1] = prev_p[:cut].copy()
+                ccnt[-1] = prev_c[:cut].copy()
+            else:
+                cpos[-1] = prev_p[:cut]
+                ccnt[-1] = prev_c[:cut]
+            cpos.append(mp)
+            ccnt.append(mc)
+            return
+
+    # General unsorted / interleaved overlap: merge when buffered entries grow large
+    cpos.append(up)
+    ccnt.append(uc)
+    if len(cpos) >= 2:
+        total_elems = sum(a.size for a in cpos)
+        if total_elems >= 2 * compact_threshold:
+            mp, mc = _aggregate_positions(cpos, ccnt)
+            cpos.clear()
+            ccnt.clear()
+            cpos.append(mp)
+            ccnt.append(mc)
+
+
+def _finalize_compacted(
+    cpos: list[NDArray[np.int64]],
+    ccnt: list[NDArray[np.int64]],
+) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
+    """Merge compacted `(pos, cnt)` chunks into final sorted unique arrays and clear lists."""
+    if not cpos:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+    if len(cpos) == 1:
+        p, c = cpos[0], ccnt[0]
+        cpos.clear()
+        ccnt.clear()
+        return p, c
+
+    is_disjoint = True
+    for i in range(len(cpos) - 1):
+        if cpos[i][-1] >= cpos[i + 1][0]:
+            is_disjoint = False
+            break
+    if is_disjoint:
+        p = np.concatenate(cpos)
+        c = np.concatenate(ccnt)
+        cpos.clear()
+        ccnt.clear()
+        return p, c
+
+    p, c = _aggregate_positions(cpos, ccnt)
+    cpos.clear()
+    ccnt.clear()
+    return p, c
+
+
+def _compact_q_buffers(
+    buf_pos: array,
+    buf_cnt: array | None,
+    cpos: list[NDArray[np.int64]],
+    ccnt: list[NDArray[np.int64]],
+    compact_threshold: int,
+) -> None:
+    """Compact `array('q')` raw buffers into `(cpos, ccnt)` without pinning array memory."""
+    if not buf_pos:
+        return
+    p_view = np.frombuffer(buf_pos, dtype=np.int64)
+    if buf_cnt is None:
+        up, uc = _aggregate_positions([p_view])
+    else:
+        c_view = np.frombuffer(buf_cnt, dtype=np.int64)
+        up, uc = _aggregate_positions([p_view], [c_view])
+    if up.base is not None:
+        up = up.copy()
+    if uc.base is not None:
+        uc = uc.copy()
+    _append_compacted(cpos, ccnt, up, uc, compact_threshold)
 
 
 # ---------------------------------------------------------------------------
@@ -769,11 +888,16 @@ def _iter_uncompressed_bam_stream(
     shift: int,
     chrom: str | None,
     use_numba: bool = True,
+    has_index: bool = False,
+    compact_threshold: int = 4_000_000,
 ) -> Iterator[ChromosomeReads]:
     """Scan an uncompressed BAM byte stream and yield per-chromosome read counts."""
-    ref_names, is_coord_sorted, rem = _parse_bam_header(chunk_iter)
+    ref_names, header_coord_sorted, rem = _parse_bam_header(chunk_iter)
     if not ref_names:
         return
+
+    is_coord_sorted = header_coord_sorted or has_index
+    thresh = max(1, int(compact_threshold))
 
     target_ref_id = -1
     if chrom is not None:
@@ -788,23 +912,73 @@ def _iter_uncompressed_bam_stream(
         else _scan_bam_records_python
     )
 
-    # Streaming mode for coordinate-sorted BAMs (low memory per chromosome)
+    # Streaming mode for coordinate-sorted (or indexed) BAMs (bounded memory per chromosome)
     if is_coord_sorted:
         cur_ref = -1
         cur_fwd: list[NDArray[np.int64]] = []
         cur_rev: list[NDArray[np.int64]] = []
+        cur_fwd_raw_n = 0
+        cur_rev_raw_n = 0
+        cur_fwd_cpos: list[NDArray[np.int64]] = []
+        cur_fwd_ccnt: list[NDArray[np.int64]] = []
+        cur_rev_cpos: list[NDArray[np.int64]] = []
+        cur_rev_ccnt: list[NDArray[np.int64]] = []
         seen_target = False
 
+        def _compact_cur_fwd() -> None:
+            nonlocal cur_fwd_raw_n
+            if not cur_fwd:
+                return
+            up, uc = _aggregate_positions(cur_fwd)
+            cur_fwd.clear()
+            cur_fwd_raw_n = 0
+            _append_compacted(cur_fwd_cpos, cur_fwd_ccnt, up, uc, thresh)
+
+        def _compact_cur_rev() -> None:
+            nonlocal cur_rev_raw_n
+            if not cur_rev:
+                return
+            up, uc = _aggregate_positions(cur_rev)
+            cur_rev.clear()
+            cur_rev_raw_n = 0
+            _append_compacted(cur_rev_cpos, cur_rev_ccnt, up, uc, thresh)
+
+        def _append_cur_reads(sub_pos: NDArray[np.int64], sub_str: NDArray[np.uint8]) -> None:
+            nonlocal cur_fwd_raw_n, cur_rev_raw_n
+            fwd_mask = sub_str == 0
+            if np.any(fwd_mask):
+                f_arr = sub_pos[fwd_mask].copy()
+                cur_fwd.append(f_arr)
+                cur_fwd_raw_n += f_arr.size
+                if cur_fwd_raw_n >= thresh:
+                    _compact_cur_fwd()
+            if not np.all(fwd_mask):
+                r_arr = sub_pos[~fwd_mask].copy()
+                cur_rev.append(r_arr)
+                cur_rev_raw_n += r_arr.size
+                if cur_rev_raw_n >= thresh:
+                    _compact_cur_rev()
+
         def _flush_current() -> ChromosomeReads | None:
-            nonlocal cur_ref, cur_fwd, cur_rev
-            if cur_ref < 0 or (not cur_fwd and not cur_rev):
+            nonlocal cur_ref, cur_fwd_raw_n, cur_rev_raw_n
+            if cur_ref < 0 or (
+                not cur_fwd and not cur_rev and not cur_fwd_cpos and not cur_rev_cpos
+            ):
                 cur_fwd.clear()
                 cur_rev.clear()
+                cur_fwd_raw_n = 0
+                cur_rev_raw_n = 0
+                cur_fwd_cpos.clear()
+                cur_fwd_ccnt.clear()
+                cur_rev_cpos.clear()
+                cur_rev_ccnt.clear()
                 return None
-            fwd_pos, fwd_cnt = _aggregate_positions(cur_fwd)
-            rev_pos, rev_cnt = _aggregate_positions(cur_rev)
-            cur_fwd.clear()
-            cur_rev.clear()
+            if cur_fwd:
+                _compact_cur_fwd()
+            if cur_rev:
+                _compact_cur_rev()
+            fwd_pos, fwd_cnt = _finalize_compacted(cur_fwd_cpos, cur_fwd_ccnt)
+            rev_pos, rev_cnt = _finalize_compacted(cur_rev_cpos, cur_rev_ccnt)
             if fwd_pos.size == 0 and rev_pos.size == 0:
                 return None
             return ChromosomeReads(
@@ -867,11 +1041,7 @@ def _iter_uncompressed_bam_stream(
                         if cr is not None:
                             emitted.append(cr)
                     cur_ref = r0
-                    fwd_mask = strands == 0
-                    if np.any(fwd_mask):
-                        cur_fwd.append(positions[fwd_mask].copy())
-                    if not np.all(fwd_mask):
-                        cur_rev.append(positions[~fwd_mask].copy())
+                    _append_cur_reads(positions, strands)
                 else:
                     # Split batch at chromosome boundaries
                     boundaries = np.flatnonzero(refs[1:] != refs[:-1]) + 1
@@ -884,13 +1054,7 @@ def _iter_uncompressed_bam_stream(
                             if cr is not None:
                                 emitted.append(cr)
                         cur_ref = r0
-                        sub_pos = positions[s_i:e_i]
-                        sub_str = strands[s_i:e_i]
-                        fwd_mask = sub_str == 0
-                        if np.any(fwd_mask):
-                            cur_fwd.append(sub_pos[fwd_mask].copy())
-                        if not np.all(fwd_mask):
-                            cur_rev.append(sub_pos[~fwd_mask].copy())
+                        _append_cur_reads(positions[s_i:e_i], strands[s_i:e_i])
 
             if target_ref_id >= 0 and last_ref > target_ref_id:
                 stop_early = True
@@ -925,11 +1089,42 @@ def _iter_uncompressed_bam_stream(
             yield cr
         return
 
-    # Unsorted / unknown-order BAM: bucket per reference ID, then yield in header order
+    # Unsorted / unknown-order BAM: bucket per reference ID with periodic compaction,
+    # then yield in header order freeing each chromosome immediately.
     fwd_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
     rev_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_raw_n_by_ref: dict[int, int] = defaultdict(int)
+    rev_raw_n_by_ref: dict[int, int] = defaultdict(int)
+    fwd_cpos_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_by_ref: dict[int, list[NDArray[np.int64]]] = defaultdict(list)
+    total_raw_n = 0
+
+    def _compact_ref_fwd(r_int: int) -> None:
+        nonlocal total_raw_n
+        chunks = fwd_by_ref.get(r_int)
+        if not chunks:
+            return
+        up, uc = _aggregate_positions(chunks)
+        chunks.clear()
+        total_raw_n -= fwd_raw_n_by_ref[r_int]
+        fwd_raw_n_by_ref[r_int] = 0
+        _append_compacted(fwd_cpos_by_ref[r_int], fwd_ccnt_by_ref[r_int], up, uc, thresh)
+
+    def _compact_ref_rev(r_int: int) -> None:
+        nonlocal total_raw_n
+        chunks = rev_by_ref.get(r_int)
+        if not chunks:
+            return
+        up, uc = _aggregate_positions(chunks)
+        chunks.clear()
+        total_raw_n -= rev_raw_n_by_ref[r_int]
+        rev_raw_n_by_ref[r_int] = 0
+        _append_compacted(rev_cpos_by_ref[r_int], rev_ccnt_by_ref[r_int], up, uc, thresh)
 
     def _accumulate_unsorted(buf: bytearray) -> int:
+        nonlocal total_raw_n
         n_bytes = len(buf)
         if n_bytes < 4:
             return 0
@@ -972,9 +1167,27 @@ def _iter_uncompressed_bam_stream(
                 sub_str = strands[rmask]
                 fmask = sub_str == 0
                 if np.any(fmask):
-                    fwd_by_ref[r_int].append(sub_pos[fmask].copy())
+                    f_arr = sub_pos[fmask].copy()
+                    fwd_by_ref[r_int].append(f_arr)
+                    fwd_raw_n_by_ref[r_int] += f_arr.size
+                    total_raw_n += f_arr.size
+                    if fwd_raw_n_by_ref[r_int] >= thresh:
+                        _compact_ref_fwd(r_int)
                 if not np.all(fmask):
-                    rev_by_ref[r_int].append(sub_pos[~fmask].copy())
+                    r_arr = sub_pos[~fmask].copy()
+                    rev_by_ref[r_int].append(r_arr)
+                    rev_raw_n_by_ref[r_int] += r_arr.size
+                    total_raw_n += r_arr.size
+                    if rev_raw_n_by_ref[r_int] >= thresh:
+                        _compact_ref_rev(r_int)
+            if total_raw_n >= 2 * thresh:
+                for r_k in list(fwd_by_ref.keys()):
+                    if fwd_by_ref[r_k]:
+                        _compact_ref_fwd(r_k)
+                for r_k in list(rev_by_ref.keys()):
+                    if rev_by_ref[r_k]:
+                        _compact_ref_rev(r_k)
+                total_raw_n = 0
         return consumed
 
     if rem:
@@ -988,10 +1201,27 @@ def _iter_uncompressed_bam_stream(
         if consumed > 0:
             del rem[:consumed]
 
-    present_refs = sorted(set(fwd_by_ref.keys()) | set(rev_by_ref.keys()))
+    present_refs = sorted(
+        set(fwd_by_ref.keys())
+        | set(rev_by_ref.keys())
+        | set(fwd_cpos_by_ref.keys())
+        | set(rev_cpos_by_ref.keys())
+    )
     for r_id in present_refs:
-        fwd_pos, fwd_cnt = _aggregate_positions(fwd_by_ref.get(r_id, []))
-        rev_pos, rev_cnt = _aggregate_positions(rev_by_ref.get(r_id, []))
+        if fwd_by_ref.get(r_id):
+            _compact_ref_fwd(r_id)
+        if rev_by_ref.get(r_id):
+            _compact_ref_rev(r_id)
+        fwd_by_ref.pop(r_id, None)
+        rev_by_ref.pop(r_id, None)
+        fwd_raw_n_by_ref.pop(r_id, None)
+        rev_raw_n_by_ref.pop(r_id, None)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_by_ref.pop(r_id, []), fwd_ccnt_by_ref.pop(r_id, [])
+        )
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_by_ref.pop(r_id, []), rev_ccnt_by_ref.pop(r_id, [])
+        )
         if fwd_pos.size > 0 or rev_pos.size > 0:
             yield ChromosomeReads(
                 chrom=ref_names[r_id],
@@ -1070,31 +1300,83 @@ def _iter_bam_pysam(
     shift: int,
     chrom: str | None,
     threads: int,
+    compact_threshold: int = 4_000_000,
 ) -> Iterator[ChromosomeReads]:
     """Optional `pysam` backend for BAM/CRAM/SAM files when installed."""
     if not _HAS_PYSAM:  # pragma: no cover
         raise RuntimeError("pysam is not installed")
 
+    thresh = max(1, int(compact_threshold))
     suffix = path.suffix.lower()
     mode = "rc" if suffix == ".cram" else ("r" if suffix == ".sam" else "rb")
-    fwd_by_chrom: dict[str, list[int]] = defaultdict(list)
-    rev_by_chrom: dict[str, list[int]] = defaultdict(list)
+    has_idx = _has_alignment_index(path)
+
+    fwd_buf_by_chrom: dict[str, array] = {}
+    rev_buf_by_chrom: dict[str, array] = {}
+    fwd_cpos_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+
+    def _compact_chrom_fwd(cname: str) -> None:
+        buf = fwd_buf_by_chrom.pop(cname, None)
+        if buf:
+            _compact_q_buffers(
+                buf, None, fwd_cpos_by_chrom[cname], fwd_ccnt_by_chrom[cname], thresh
+            )
+
+    def _compact_chrom_rev(cname: str) -> None:
+        buf = rev_buf_by_chrom.pop(cname, None)
+        if buf:
+            _compact_q_buffers(
+                buf, None, rev_cpos_by_chrom[cname], rev_ccnt_by_chrom[cname], thresh
+            )
+
+    def _emit_chrom(cname: str) -> ChromosomeReads | None:
+        _compact_chrom_fwd(cname)
+        _compact_chrom_rev(cname)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_by_chrom.pop(cname, []), fwd_ccnt_by_chrom.pop(cname, [])
+        )
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_by_chrom.pop(cname, []), rev_ccnt_by_chrom.pop(cname, [])
+        )
+        if fwd_pos.size == 0 and rev_pos.size == 0:
+            return None
+        return ChromosomeReads(
+            chrom=cname,
+            fwd_pos=fwd_pos,
+            fwd_cnt=fwd_cnt,
+            rev_pos=rev_pos,
+            rev_cnt=rev_cnt,
+        )
 
     with pysam.AlignmentFile(str(path), mode, threads=max(1, threads)) as aln:
         ref_names = list(aln.references)
         if chrom is not None and chrom not in ref_names:
             return
-        if chrom is not None and _has_alignment_index(path):
+        header_so = ""
+        try:
+            hd = aln.header.to_dict().get("HD", {})
+            header_so = str(hd.get("SO", ""))
+        except Exception:
+            header_so = ""
+        is_coord_sorted = (header_so == "coordinate") or has_idx
+
+        if chrom is not None and has_idx:
             iterator = aln.fetch(chrom)
         else:
             iterator = aln.fetch(until_eof=True)
 
+        prev_chrom: str | None = None
         for read in iterator:
             ref_id = read.reference_id
             if ref_id < 0:
                 continue
             rchrom = ref_names[ref_id]
             if chrom is not None and rchrom != chrom:
+                if is_coord_sorted and prev_chrom == chrom:
+                    break
                 continue
             flag = read.flag
             if (flag & reject_flags) != 0:
@@ -1160,29 +1442,45 @@ def _iter_bam_pysam(
             if coord < 1:
                 coord = 1
 
+            if rchrom != prev_chrom:
+                if prev_chrom is not None:
+                    if is_coord_sorted:
+                        cr = _emit_chrom(prev_chrom)
+                        if cr is not None:
+                            yield cr
+                    else:
+                        _compact_chrom_fwd(prev_chrom)
+                        _compact_chrom_rev(prev_chrom)
+                prev_chrom = rchrom
+
             if strand == 0:
-                fwd_by_chrom[rchrom].append(coord)
+                fbuf = fwd_buf_by_chrom.get(rchrom)
+                if fbuf is None:
+                    fbuf = array("q")
+                    fwd_buf_by_chrom[rchrom] = fbuf
+                fbuf.append(coord)
+                if len(fbuf) >= thresh:
+                    _compact_chrom_fwd(rchrom)
             else:
-                rev_by_chrom[rchrom].append(coord)
+                rbuf = rev_buf_by_chrom.get(rchrom)
+                if rbuf is None:
+                    rbuf = array("q")
+                    rev_buf_by_chrom[rchrom] = rbuf
+                rbuf.append(coord)
+                if len(rbuf) >= thresh:
+                    _compact_chrom_rev(rchrom)
+
+        if is_coord_sorted:
+            if prev_chrom is not None:
+                cr = _emit_chrom(prev_chrom)
+                if cr is not None:
+                    yield cr
+            return
 
     for rchrom in ref_names:
-        f_list = fwd_by_chrom.get(rchrom)
-        r_list = rev_by_chrom.get(rchrom)
-        if not f_list and not r_list:
-            continue
-        fwd_pos, fwd_cnt = _aggregate_positions(
-            [np.asarray(f_list, dtype=np.int64)] if f_list else []
-        )
-        rev_pos, rev_cnt = _aggregate_positions(
-            [np.asarray(r_list, dtype=np.int64)] if r_list else []
-        )
-        yield ChromosomeReads(
-            chrom=rchrom,
-            fwd_pos=fwd_pos,
-            fwd_cnt=fwd_cnt,
-            rev_pos=rev_pos,
-            rev_cnt=rev_cnt,
-        )
+        cr = _emit_chrom(rchrom)
+        if cr is not None:
+            yield cr
 
 
 def _iter_sam_text(
@@ -1196,19 +1494,71 @@ def _iter_sam_text(
     max_insert: int,
     shift: int,
     chrom: str | None,
+    compact_threshold: int = 4_000_000,
 ) -> Iterator[ChromosomeReads]:
     """Pure-Python text SAM fallback when neither samtools nor pysam is available."""
+    thresh = max(1, int(compact_threshold))
+    is_coord_sorted = False
     ref_order: list[str] = []
     ref_seen: set[str] = set()
-    fwd_by_chrom: dict[str, list[int]] = defaultdict(list)
-    rev_by_chrom: dict[str, list[int]] = defaultdict(list)
+    fwd_buf_by_chrom: dict[str, array] = {}
+    rev_buf_by_chrom: dict[str, array] = {}
+    fwd_cpos_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_by_chrom: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
 
+    def _compact_chrom_fwd(cname: str) -> None:
+        buf = fwd_buf_by_chrom.pop(cname, None)
+        if buf:
+            _compact_q_buffers(
+                buf, None, fwd_cpos_by_chrom[cname], fwd_ccnt_by_chrom[cname], thresh
+            )
+
+    def _compact_chrom_rev(cname: str) -> None:
+        buf = rev_buf_by_chrom.pop(cname, None)
+        if buf:
+            _compact_q_buffers(
+                buf, None, rev_cpos_by_chrom[cname], rev_ccnt_by_chrom[cname], thresh
+            )
+
+    def _emit_chrom(cname: str) -> ChromosomeReads | None:
+        _compact_chrom_fwd(cname)
+        _compact_chrom_rev(cname)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_by_chrom.pop(cname, []), fwd_ccnt_by_chrom.pop(cname, [])
+        )
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_by_chrom.pop(cname, []), rev_ccnt_by_chrom.pop(cname, [])
+        )
+        if fwd_pos.size == 0 and rev_pos.size == 0:
+            return None
+        return ChromosomeReads(
+            chrom=cname,
+            fwd_pos=fwd_pos,
+            fwd_cnt=fwd_cnt,
+            rev_pos=rev_pos,
+            rev_cnt=rev_cnt,
+        )
+
+    def _cigar_ref_len(cigar_str: str) -> int:
+        return sum(
+            int(length)
+            for length, op in _CIGAR_TEXT_RE.findall(cigar_str)
+            if op in _REF_CIGAR_OPS
+        )
+
+    prev_chrom: str | None = None
     with _open_text_read(path) as fh:
         for line in fh:
             if not line:
                 continue
             if line[0] == "@":
-                if line.startswith("@SQ"):
+                if line.startswith("@HD"):
+                    hd_line = line.rstrip("\r\n")
+                    if "\tSO:coordinate" in hd_line or hd_line.endswith("SO:coordinate"):
+                        is_coord_sorted = True
+                elif line.startswith("@SQ"):
                     for tok in line.rstrip("\r\n").split("\t")[1:]:
                         if tok.startswith("SN:"):
                             sn = tok[3:]
@@ -1223,6 +1573,8 @@ def _iter_sam_text(
             if rname == "*":
                 continue
             if chrom is not None and rname != chrom:
+                if is_coord_sorted and prev_chrom == chrom:
+                    break
                 continue
             flag = int(parts[1])
             if (flag & reject_flags) != 0:
@@ -1245,13 +1597,6 @@ def _iter_sam_text(
             pos0 = pos1 - 1
             is_paired = (flag & 0x1) != 0
             is_rev = (flag & 0x10) != 0
-
-            def _cigar_ref_len(cigar_str: str) -> int:
-                return sum(
-                    int(length)
-                    for length, op in _CIGAR_TEXT_RE.findall(cigar_str)
-                    if op in _REF_CIGAR_OPS
-                )
 
             if read_mode_id == 0:
                 if is_paired and (flag & 0x40) == 0:
@@ -1297,32 +1642,49 @@ def _iter_sam_text(
             if coord < 1:
                 coord = 1
 
+            if rname != prev_chrom:
+                if prev_chrom is not None:
+                    if is_coord_sorted:
+                        cr = _emit_chrom(prev_chrom)
+                        if cr is not None:
+                            yield cr
+                    else:
+                        _compact_chrom_fwd(prev_chrom)
+                        _compact_chrom_rev(prev_chrom)
+                prev_chrom = rname
+
             if rname not in ref_seen:
                 ref_seen.add(rname)
                 ref_order.append(rname)
+
             if strand == 0:
-                fwd_by_chrom[rname].append(coord)
+                fbuf = fwd_buf_by_chrom.get(rname)
+                if fbuf is None:
+                    fbuf = array("q")
+                    fwd_buf_by_chrom[rname] = fbuf
+                fbuf.append(coord)
+                if len(fbuf) >= thresh:
+                    _compact_chrom_fwd(rname)
             else:
-                rev_by_chrom[rname].append(coord)
+                rbuf = rev_buf_by_chrom.get(rname)
+                if rbuf is None:
+                    rbuf = array("q")
+                    rev_buf_by_chrom[rname] = rbuf
+                rbuf.append(coord)
+                if len(rbuf) >= thresh:
+                    _compact_chrom_rev(rname)
+
+    if is_coord_sorted:
+        if prev_chrom is not None:
+            cr = _emit_chrom(prev_chrom)
+            if cr is not None:
+                yield cr
+        return
 
     for rname in ref_order:
-        f_list = fwd_by_chrom.get(rname)
-        r_list = rev_by_chrom.get(rname)
-        if not f_list and not r_list:
-            continue
-        fwd_pos, fwd_cnt = _aggregate_positions(
-            [np.asarray(f_list, dtype=np.int64)] if f_list else []
-        )
-        rev_pos, rev_cnt = _aggregate_positions(
-            [np.asarray(r_list, dtype=np.int64)] if r_list else []
-        )
-        yield ChromosomeReads(
-            chrom=rname,
-            fwd_pos=fwd_pos,
-            fwd_cnt=fwd_cnt,
-            rev_pos=rev_pos,
-            rev_cnt=rev_cnt,
-        )
+        cr = _emit_chrom(rname)
+        if cr is not None:
+            yield cr
 
 
 def iter_bam_chromosomes(
@@ -1337,6 +1699,7 @@ def iter_bam_chromosomes(
     shift: int = 0,
     chrom: str | None = None,
     threads: int = 1,
+    compact_threshold: int = 4_000_000,
 ) -> Iterator[ChromosomeReads]:
     """Stream per-chromosome 1-based tag counts directly from a BAM/CRAM/SAM file.
 
@@ -1358,6 +1721,7 @@ def iter_bam_chromosomes(
     max_ins = -1 if max_insert is None else int(max_insert)
     n_threads = max(1, int(threads))
     suffix = p.suffix.lower()
+    has_idx = _has_alignment_index(p)
 
     samtools_bin = _find_samtools()
 
@@ -1375,6 +1739,8 @@ def iter_bam_chromosomes(
                 max_insert=max_ins,
                 shift=int(shift),
                 chrom=chrom,
+                has_index=has_idx,
+                compact_threshold=compact_threshold,
             )
             return
         if _HAS_PYSAM:
@@ -1389,6 +1755,7 @@ def iter_bam_chromosomes(
                 shift=int(shift),
                 chrom=chrom,
                 threads=n_threads,
+                compact_threshold=compact_threshold,
             )
             return
         if suffix == ".sam":
@@ -1402,6 +1769,7 @@ def iter_bam_chromosomes(
                 max_insert=max_ins,
                 shift=int(shift),
                 chrom=chrom,
+                compact_threshold=compact_threshold,
             )
             return
         raise RuntimeError(
@@ -1420,6 +1788,8 @@ def iter_bam_chromosomes(
             max_insert=max_ins,
             shift=int(shift),
             chrom=chrom,
+            has_index=has_idx,
+            compact_threshold=compact_threshold,
         )
         return
 
@@ -1436,6 +1806,8 @@ def iter_bam_chromosomes(
             max_insert=max_ins,
             shift=int(shift),
             chrom=chrom,
+            has_index=has_idx,
+            compact_threshold=compact_threshold,
         )
 
 
@@ -1495,15 +1867,34 @@ def _iter_idx_chromosomes(
     *,
     shift: int = 0,
     chrom: str | None = None,
+    compact_threshold: int = 2_000_000,
 ) -> Iterator[ChromosomeReads]:
-    """Read 4- or 5-column `.idx`/`.scidx`/`.tab` files, yielding ChromosomeReads."""
+    """Read 4- or 5-column `.idx`/`.scidx`/`.tab` files with bounded RAM."""
+    thresh = max(1, int(compact_threshold))
     chrom_order: list[str] = []
     chrom_seen: set[str] = set()
-    fwd_pos_map: dict[str, list[int]] = defaultdict(list)
-    fwd_cnt_map: dict[str, list[int]] = defaultdict(list)
-    rev_pos_map: dict[str, list[int]] = defaultdict(list)
-    rev_cnt_map: dict[str, list[int]] = defaultdict(list)
+    fwd_pos_bufs: dict[str, array] = {}
+    fwd_cnt_bufs: dict[str, array] = {}
+    rev_pos_bufs: dict[str, array] = {}
+    rev_cnt_bufs: dict[str, array] = {}
+    fwd_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
 
+    def _compact_fwd(cname: str) -> None:
+        fp = fwd_pos_bufs.pop(cname, None)
+        fc = fwd_cnt_bufs.pop(cname, None)
+        if fp:
+            _compact_q_buffers(fp, fc, fwd_cpos_map[cname], fwd_ccnt_map[cname], thresh)
+
+    def _compact_rev(cname: str) -> None:
+        rp = rev_pos_bufs.pop(cname, None)
+        rc = rev_cnt_bufs.pop(cname, None)
+        if rp:
+            _compact_q_buffers(rp, rc, rev_cpos_map[cname], rev_ccnt_map[cname], thresh)
+
+    prev_chrom: str | None = None
     with _open_text_read(path) as fh:
         for raw in fh:
             line = raw.strip()
@@ -1526,6 +1917,12 @@ def _iter_idx_chromosomes(
             if fwd <= 0 and rev <= 0:
                 continue
 
+            if cname != prev_chrom:
+                if prev_chrom is not None:
+                    _compact_fwd(prev_chrom)
+                    _compact_rev(prev_chrom)
+                prev_chrom = cname
+
             if cname not in chrom_seen:
                 chrom_seen.add(cname)
                 chrom_order.append(cname)
@@ -1534,35 +1931,43 @@ def _iter_idx_chromosomes(
                 fpos = pos + shift if shift else pos
                 if fpos < 1:
                     fpos = 1
-                fwd_pos_map[cname].append(fpos)
-                fwd_cnt_map[cname].append(fwd)
+                fp_buf = fwd_pos_bufs.get(cname)
+                if fp_buf is None:
+                    fp_buf = array("q")
+                    fc_buf = array("q")
+                    fwd_pos_bufs[cname] = fp_buf
+                    fwd_cnt_bufs[cname] = fc_buf
+                else:
+                    fc_buf = fwd_cnt_bufs[cname]
+                fp_buf.append(fpos)
+                fc_buf.append(fwd)
+                if len(fp_buf) >= thresh:
+                    _compact_fwd(cname)
             if rev > 0:
                 rpos = pos - shift if shift else pos
                 if rpos < 1:
                     rpos = 1
-                rev_pos_map[cname].append(rpos)
-                rev_cnt_map[cname].append(rev)
+                rp_buf = rev_pos_bufs.get(cname)
+                if rp_buf is None:
+                    rp_buf = array("q")
+                    rc_buf = array("q")
+                    rev_pos_bufs[cname] = rp_buf
+                    rev_cnt_bufs[cname] = rc_buf
+                else:
+                    rc_buf = rev_cnt_bufs[cname]
+                rp_buf.append(rpos)
+                rc_buf.append(rev)
+                if len(rp_buf) >= thresh:
+                    _compact_rev(cname)
 
     for cname in chrom_order:
-        fp = fwd_pos_map.get(cname)
-        rp = rev_pos_map.get(cname)
-        if not fp and not rp:
-            continue
-        fwd_pos, fwd_cnt = (
-            _aggregate_positions(
-                [np.asarray(fp, dtype=np.int64)],
-                [np.asarray(fwd_cnt_map[cname], dtype=np.int64)],
-            )
-            if fp
-            else (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+        _compact_fwd(cname)
+        _compact_rev(cname)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_map.pop(cname, []), fwd_ccnt_map.pop(cname, [])
         )
-        rev_pos, rev_cnt = (
-            _aggregate_positions(
-                [np.asarray(rp, dtype=np.int64)],
-                [np.asarray(rev_cnt_map[cname], dtype=np.int64)],
-            )
-            if rp
-            else (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_map.pop(cname, []), rev_ccnt_map.pop(cname, [])
         )
         if fwd_pos.size > 0 or rev_pos.size > 0:
             yield ChromosomeReads(
@@ -1579,15 +1984,34 @@ def _iter_gff_reads_chromosomes(
     *,
     shift: int = 0,
     chrom: str | None = None,
+    compact_threshold: int = 2_000_000,
 ) -> Iterator[ChromosomeReads]:
-    """Read GFF/GFF3 read files, handling `.` and float scores safely."""
+    """Read GFF/GFF3 read files with bounded RAM, handling `.` and float scores safely."""
+    thresh = max(1, int(compact_threshold))
     chrom_order: list[str] = []
     chrom_seen: set[str] = set()
-    fwd_pos_map: dict[str, list[int]] = defaultdict(list)
-    fwd_cnt_map: dict[str, list[int]] = defaultdict(list)
-    rev_pos_map: dict[str, list[int]] = defaultdict(list)
-    rev_cnt_map: dict[str, list[int]] = defaultdict(list)
+    fwd_pos_bufs: dict[str, array] = {}
+    fwd_cnt_bufs: dict[str, array] = {}
+    rev_pos_bufs: dict[str, array] = {}
+    rev_cnt_bufs: dict[str, array] = {}
+    fwd_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
 
+    def _compact_fwd(cname: str) -> None:
+        fp = fwd_pos_bufs.pop(cname, None)
+        fc = fwd_cnt_bufs.pop(cname, None)
+        if fp:
+            _compact_q_buffers(fp, fc, fwd_cpos_map[cname], fwd_ccnt_map[cname], thresh)
+
+    def _compact_rev(cname: str) -> None:
+        rp = rev_pos_bufs.pop(cname, None)
+        rc = rev_cnt_bufs.pop(cname, None)
+        if rp:
+            _compact_q_buffers(rp, rc, rev_cpos_map[cname], rev_ccnt_map[cname], thresh)
+
+    prev_chrom: str | None = None
     with _open_text_read(path) as fh:
         for raw in fh:
             line = raw.strip()
@@ -1611,6 +2035,12 @@ def _iter_gff_reads_chromosomes(
                 continue
 
             strand = parts[6].strip()
+            if cname != prev_chrom:
+                if prev_chrom is not None:
+                    _compact_fwd(prev_chrom)
+                    _compact_rev(prev_chrom)
+                prev_chrom = cname
+
             if cname not in chrom_seen:
                 chrom_seen.add(cname)
                 chrom_order.append(cname)
@@ -1619,35 +2049,43 @@ def _iter_gff_reads_chromosomes(
                 pos = end - shift if shift else end
                 if pos < 1:
                     pos = 1
-                rev_pos_map[cname].append(pos)
-                rev_cnt_map[cname].append(cnt)
+                rp_buf = rev_pos_bufs.get(cname)
+                if rp_buf is None:
+                    rp_buf = array("q")
+                    rc_buf = array("q")
+                    rev_pos_bufs[cname] = rp_buf
+                    rev_cnt_bufs[cname] = rc_buf
+                else:
+                    rc_buf = rev_cnt_bufs[cname]
+                rp_buf.append(pos)
+                rc_buf.append(cnt)
+                if len(rp_buf) >= thresh:
+                    _compact_rev(cname)
             else:
                 pos = start + shift if shift else start
                 if pos < 1:
                     pos = 1
-                fwd_pos_map[cname].append(pos)
-                fwd_cnt_map[cname].append(cnt)
+                fp_buf = fwd_pos_bufs.get(cname)
+                if fp_buf is None:
+                    fp_buf = array("q")
+                    fc_buf = array("q")
+                    fwd_pos_bufs[cname] = fp_buf
+                    fwd_cnt_bufs[cname] = fc_buf
+                else:
+                    fc_buf = fwd_cnt_bufs[cname]
+                fp_buf.append(pos)
+                fc_buf.append(cnt)
+                if len(fp_buf) >= thresh:
+                    _compact_fwd(cname)
 
     for cname in chrom_order:
-        fp = fwd_pos_map.get(cname)
-        rp = rev_pos_map.get(cname)
-        if not fp and not rp:
-            continue
-        fwd_pos, fwd_cnt = (
-            _aggregate_positions(
-                [np.asarray(fp, dtype=np.int64)],
-                [np.asarray(fwd_cnt_map[cname], dtype=np.int64)],
-            )
-            if fp
-            else (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+        _compact_fwd(cname)
+        _compact_rev(cname)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_map.pop(cname, []), fwd_ccnt_map.pop(cname, [])
         )
-        rev_pos, rev_cnt = (
-            _aggregate_positions(
-                [np.asarray(rp, dtype=np.int64)],
-                [np.asarray(rev_cnt_map[cname], dtype=np.int64)],
-            )
-            if rp
-            else (np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64))
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_map.pop(cname, []), rev_ccnt_map.pop(cname, [])
         )
         if fwd_pos.size > 0 or rev_pos.size > 0:
             yield ChromosomeReads(
@@ -1664,13 +2102,30 @@ def _iter_bed_reads_chromosomes(
     *,
     shift: int = 0,
     chrom: str | None = None,
+    compact_threshold: int = 2_000_000,
 ) -> Iterator[ChromosomeReads]:
-    """Read 3+/6-column BED read files (`start+1` for `+`, `end` for `-`)."""
+    """Read 3+/6-column BED read files with bounded RAM (`start+1` for `+`, `end` for `-`)."""
+    thresh = max(1, int(compact_threshold))
     chrom_order: list[str] = []
     chrom_seen: set[str] = set()
-    fwd_pos_map: dict[str, list[int]] = defaultdict(list)
-    rev_pos_map: dict[str, list[int]] = defaultdict(list)
+    fwd_pos_bufs: dict[str, array] = {}
+    rev_pos_bufs: dict[str, array] = {}
+    fwd_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    fwd_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_cpos_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
+    rev_ccnt_map: dict[str, list[NDArray[np.int64]]] = defaultdict(list)
 
+    def _compact_fwd(cname: str) -> None:
+        fp = fwd_pos_bufs.pop(cname, None)
+        if fp:
+            _compact_q_buffers(fp, None, fwd_cpos_map[cname], fwd_ccnt_map[cname], thresh)
+
+    def _compact_rev(cname: str) -> None:
+        rp = rev_pos_bufs.pop(cname, None)
+        if rp:
+            _compact_q_buffers(rp, None, rev_cpos_map[cname], rev_ccnt_map[cname], thresh)
+
+    prev_chrom: str | None = None
     with _open_text_read(path) as fh:
         for raw in fh:
             line = raw.strip()
@@ -1692,6 +2147,12 @@ def _iter_bed_reads_chromosomes(
                 continue
 
             strand = parts[5].strip() if len(parts) >= 6 else "+"
+            if cname != prev_chrom:
+                if prev_chrom is not None:
+                    _compact_fwd(prev_chrom)
+                    _compact_rev(prev_chrom)
+                prev_chrom = cname
+
             if cname not in chrom_seen:
                 chrom_seen.add(cname)
                 chrom_order.append(cname)
@@ -1700,23 +2161,33 @@ def _iter_bed_reads_chromosomes(
                 pos = end1 - shift if shift else end1
                 if pos < 1:
                     pos = 1
-                rev_pos_map[cname].append(pos)
+                rp_buf = rev_pos_bufs.get(cname)
+                if rp_buf is None:
+                    rp_buf = array("q")
+                    rev_pos_bufs[cname] = rp_buf
+                rp_buf.append(pos)
+                if len(rp_buf) >= thresh:
+                    _compact_rev(cname)
             else:
                 pos = (start0 + 1) + shift if shift else (start0 + 1)
                 if pos < 1:
                     pos = 1
-                fwd_pos_map[cname].append(pos)
+                fp_buf = fwd_pos_bufs.get(cname)
+                if fp_buf is None:
+                    fp_buf = array("q")
+                    fwd_pos_bufs[cname] = fp_buf
+                fp_buf.append(pos)
+                if len(fp_buf) >= thresh:
+                    _compact_fwd(cname)
 
     for cname in chrom_order:
-        fp = fwd_pos_map.get(cname)
-        rp = rev_pos_map.get(cname)
-        if not fp and not rp:
-            continue
-        fwd_pos, fwd_cnt = _aggregate_positions(
-            [np.asarray(fp, dtype=np.int64)] if fp else []
+        _compact_fwd(cname)
+        _compact_rev(cname)
+        fwd_pos, fwd_cnt = _finalize_compacted(
+            fwd_cpos_map.pop(cname, []), fwd_ccnt_map.pop(cname, [])
         )
-        rev_pos, rev_cnt = _aggregate_positions(
-            [np.asarray(rp, dtype=np.int64)] if rp else []
+        rev_pos, rev_cnt = _finalize_compacted(
+            rev_cpos_map.pop(cname, []), rev_ccnt_map.pop(cname, [])
         )
         if fwd_pos.size > 0 or rev_pos.size > 0:
             yield ChromosomeReads(
@@ -1750,15 +2221,18 @@ def iter_reads_chromosomes(
     eff_suffix = _effective_suffix(p)
     shift = int(bam_kwargs.get("shift", 0) or 0)
     chrom = bam_kwargs.get("chrom", None)
+    text_extra: dict[str, int] = {}
+    if "compact_threshold" in bam_kwargs and bam_kwargs["compact_threshold"] is not None:
+        text_extra["compact_threshold"] = int(bam_kwargs["compact_threshold"])
 
     if eff_suffix in (".idx", ".scidx", ".tab", ".tsv", ".txt"):
-        yield from _iter_idx_chromosomes(p, shift=shift, chrom=chrom)
+        yield from _iter_idx_chromosomes(p, shift=shift, chrom=chrom, **text_extra)
         return
     if eff_suffix in (".gff", ".gff3"):
-        yield from _iter_gff_reads_chromosomes(p, shift=shift, chrom=chrom)
+        yield from _iter_gff_reads_chromosomes(p, shift=shift, chrom=chrom, **text_extra)
         return
     if eff_suffix in (".bed", ".bed6"):
-        yield from _iter_bed_reads_chromosomes(p, shift=shift, chrom=chrom)
+        yield from _iter_bed_reads_chromosomes(p, shift=shift, chrom=chrom, **text_extra)
         return
 
     # Fallback: sniff magic bytes for BAM
@@ -1778,8 +2252,190 @@ def iter_reads_chromosomes(
 
 
 # ---------------------------------------------------------------------------
-# scIDX & Peak File Readers / Writers
+# scIDX & Peak File Readers / Streaming Writers
 # ---------------------------------------------------------------------------
+
+
+def _merge_scidx_chunk_python(
+    fp: NDArray[np.int64],
+    fc: NDArray[np.int64],
+    fi: int,
+    rp: NDArray[np.int64],
+    rc: NDArray[np.int64],
+    ri: int,
+    out_p: NDArray[np.int64],
+    out_f: NDArray[np.int64],
+    out_r: NDArray[np.int64],
+    max_rows: int,
+) -> tuple[int, int, int]:
+    nf = fp.size
+    nr = rp.size
+    n = 0
+    while n < max_rows and fi < nf and ri < nr:
+        pf = int(fp[fi])
+        pr = int(rp[ri])
+        if pf < pr:
+            out_p[n] = pf
+            out_f[n] = fc[fi]
+            out_r[n] = 0
+            fi += 1
+        elif pr < pf:
+            out_p[n] = pr
+            out_f[n] = 0
+            out_r[n] = rc[ri]
+            ri += 1
+        else:
+            out_p[n] = pf
+            out_f[n] = fc[fi]
+            out_r[n] = rc[ri]
+            fi += 1
+            ri += 1
+        n += 1
+    while n < max_rows and fi < nf:
+        out_p[n] = fp[fi]
+        out_f[n] = fc[fi]
+        out_r[n] = 0
+        fi += 1
+        n += 1
+    while n < max_rows and ri < nr:
+        out_p[n] = rp[ri]
+        out_f[n] = 0
+        out_r[n] = rc[ri]
+        ri += 1
+        n += 1
+    return fi, ri, n
+
+
+if _HAS_NUMBA:
+
+    @njit(cache=True)
+    def _merge_scidx_chunk_numba(
+        fp: NDArray[np.int64],
+        fc: NDArray[np.int64],
+        fi: int,
+        rp: NDArray[np.int64],
+        rc: NDArray[np.int64],
+        ri: int,
+        out_p: NDArray[np.int64],
+        out_f: NDArray[np.int64],
+        out_r: NDArray[np.int64],
+        max_rows: int,
+    ) -> tuple[int, int, int]:
+        nf = fp.size
+        nr = rp.size
+        n = 0
+        while n < max_rows and fi < nf and ri < nr:
+            pf = fp[fi]
+            pr = rp[ri]
+            if pf < pr:
+                out_p[n] = pf
+                out_f[n] = fc[fi]
+                out_r[n] = 0
+                fi += 1
+            elif pr < pf:
+                out_p[n] = pr
+                out_f[n] = 0
+                out_r[n] = rc[ri]
+                ri += 1
+            else:
+                out_p[n] = pf
+                out_f[n] = fc[fi]
+                out_r[n] = rc[ri]
+                fi += 1
+                ri += 1
+            n += 1
+        while n < max_rows and fi < nf:
+            out_p[n] = fp[fi]
+            out_f[n] = fc[fi]
+            out_r[n] = 0
+            fi += 1
+            n += 1
+        while n < max_rows and ri < nr:
+            out_p[n] = rp[ri]
+            out_f[n] = 0
+            out_r[n] = rc[ri]
+            ri += 1
+            n += 1
+        return fi, ri, n
+
+
+class ScIdxStreamWriter:
+    """Streaming 5-column scIDX/IDX writer (plain or `.gz`) with bounded chunk memory."""
+
+    def __init__(
+        self,
+        output_path: str | Path,
+        include_header: bool = True,
+        chunk_size: int = 100_000,
+    ) -> None:
+        self.output_path = Path(output_path)
+        self.include_header = bool(include_header)
+        self.chunk_size = max(1, int(chunk_size))
+        self._fh: TextIO | None = None
+
+    def __enter__(self) -> ScIdxStreamWriter:
+        self._fh = _open_text_write(self.output_path)
+        if self.include_header:
+            self._fh.write("chrom\tindex\tforward\treverse\tvalue\n")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def write_chromosome(self, cr: ChromosomeReads) -> None:
+        if self._fh is None:
+            raise RuntimeError("ScIdxStreamWriter must be used as an open context manager")
+        fh = self._fh
+        cname = cr.chrom
+        fp, fc = cr.fwd_pos, cr.fwd_cnt
+        rp, rc = cr.rev_pos, cr.rev_cnt
+        nf, nr = fp.size, rp.size
+        if nf == 0 and nr == 0:
+            return
+
+        step = self.chunk_size
+        if nf == 0:
+            for start in range(0, nr, step):
+                end = min(nr, start + step)
+                fh.writelines(
+                    f"{cname}\t{p}\t0\t{c}\t{c}\n"
+                    for p, c in zip(rp[start:end].tolist(), rc[start:end].tolist())
+                )
+            return
+
+        if nr == 0:
+            for start in range(0, nf, step):
+                end = min(nf, start + step)
+                fh.writelines(
+                    f"{cname}\t{p}\t{c}\t0\t{c}\n"
+                    for p, c in zip(fp[start:end].tolist(), fc[start:end].tolist())
+                )
+            return
+
+        buf_len = min(step, nf + nr)
+        out_p = np.empty(buf_len, dtype=np.int64)
+        out_f = np.empty(buf_len, dtype=np.int64)
+        out_r = np.empty(buf_len, dtype=np.int64)
+        merge_fn = _merge_scidx_chunk_numba if _HAS_NUMBA else _merge_scidx_chunk_python
+
+        fi = 0
+        ri = 0
+        while fi < nf or ri < nr:
+            fi, ri, n = merge_fn(fp, fc, fi, rp, rc, ri, out_p, out_f, out_r, buf_len)
+            if n == 0:
+                break
+            p_list = out_p[:n].tolist()
+            f_list = out_f[:n].tolist()
+            r_list = out_r[:n].tolist()
+            fh.writelines(
+                f"{cname}\t{p}\t{f}\t{r}\t{f + r}\n"
+                for p, f, r in zip(p_list, f_list, r_list)
+            )
 
 
 def write_scidx(
@@ -1792,46 +2448,9 @@ def write_scidx(
     items: Iterable[ChromosomeReads] = (
         (chrom_reads,) if isinstance(chrom_reads, ChromosomeReads) else chrom_reads
     )
-
-    with _open_text_write(out) as fh:
-        if include_header:
-            fh.write("chrom\tindex\tforward\treverse\tvalue\n")
-
+    with ScIdxStreamWriter(out, include_header=include_header) as writer:
         for cr in items:
-            fp, fc = cr.fwd_pos, cr.fwd_cnt
-            rp, rc = cr.rev_pos, cr.rev_cnt
-            nf, nr = fp.size, rp.size
-            if nf == 0 and nr == 0:
-                continue
-
-            if nf == 0:
-                lines = [
-                    f"{cr.chrom}\t{int(p)}\t0\t{int(c)}\t{int(c)}\n"
-                    for p, c in zip(rp, rc)
-                ]
-                fh.writelines(lines)
-                continue
-
-            if nr == 0:
-                lines = [
-                    f"{cr.chrom}\t{int(p)}\t{int(c)}\t0\t{int(c)}\n"
-                    for p, c in zip(fp, fc)
-                ]
-                fh.writelines(lines)
-                continue
-
-            all_pos = np.union1d(fp, rp)
-            fwd_full = np.zeros(all_pos.size, dtype=np.int64)
-            rev_full = np.zeros(all_pos.size, dtype=np.int64)
-            fwd_full[np.searchsorted(all_pos, fp)] = fc
-            rev_full[np.searchsorted(all_pos, rp)] = rc
-            tot_full = fwd_full + rev_full
-            cname = cr.chrom
-            fh.writelines(
-                f"{cname}\t{int(p)}\t{int(f)}\t{int(r)}\t{int(t)}\n"
-                for p, f, r, t in zip(all_pos, fwd_full, rev_full, tot_full)
-            )
-
+            writer.write_chromosome(cr)
     return out
 
 
@@ -1969,6 +2588,218 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
     return peaks
 
 
+class PeakStreamWriter:
+    """Streaming peak writer supporting `gff`, `bed`, `narrowpeak`, and `txt` (plain or `.gz`).
+
+    Supports writing both `CalledPeak` sequences and compact NumPy arrays while
+    maintaining `total_written` and 1-based running `peak_<N>` names for `narrowpeak`
+    across chunks and chromosomes.
+    """
+
+    def __init__(
+        self,
+        output_path: str | Path,
+        fmt: str = "gff",
+        chunk_size: int = 50_000,
+    ) -> None:
+        norm_fmt = fmt.lower()
+        if norm_fmt == "gff3":
+            norm_fmt = "gff"
+        if norm_fmt not in ("gff", "bed", "narrowpeak", "txt"):
+            raise ValueError(
+                f"Unsupported peak output format {fmt!r}; expected 'gff', 'bed', 'narrowpeak', or 'txt'"
+            )
+        self.output_path = Path(output_path)
+        self.fmt = norm_fmt
+        self.chunk_size = max(1, int(chunk_size))
+        self.total_written: int = 0
+        self._fh: TextIO | None = None
+
+    def __enter__(self) -> PeakStreamWriter:
+        self._fh = _open_text_write(self.output_path)
+        if self.fmt == "txt":
+            self._fh.write("chrom\tstrand\tstart\tend\tvalue\n")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def write_peaks(self, peaks: Sequence[CalledPeak]) -> int:
+        if self._fh is None:
+            raise RuntimeError("PeakStreamWriter must be used as an open context manager")
+        n = len(peaks)
+        if n == 0:
+            return 0
+        fh = self._fh
+        fmt = self.fmt
+        step = self.chunk_size
+
+        if fmt == "gff":
+            for i in range(0, n, step):
+                fh.writelines(
+                    f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{_format_score(p.value)}"
+                    f"\t{p.strand}\t.\tstddev={p.stddev:.6f};height={p.height:.6f}\n"
+                    for p in peaks[i : i + step]
+                )
+        elif fmt == "txt":
+            for i in range(0, n, step):
+                fh.writelines(
+                    f"{p.chrom}\t{p.strand}\t{p.start}\t{p.end}\t{_format_score(p.value)}\n"
+                    for p in peaks[i : i + step]
+                )
+        elif fmt == "bed":
+            for i in range(0, n, step):
+                fh.writelines(
+                    f"{p.chrom}\t{max(0, p.start - 1)}\t{p.end}\t"
+                    f"{p.chrom}:{p.start}-{p.end}\t{_format_score(p.value)}\t{p.strand}\n"
+                    for p in peaks[i : i + step]
+                )
+        elif fmt == "narrowpeak":
+            base_idx = self.total_written + 1
+            for i in range(0, n, step):
+                chunk = peaks[i : i + step]
+                fh.writelines(
+                    f"{p.chrom}\t{max(0, p.start - 1)}\t{p.end}\tpeak_{idx_i}\t"
+                    f"{min(1000, max(0, int(round(p.value))))}\t{p.strand}\t"
+                    f"{p.value:.6g}\t-1\t-1\t{max(0, (p.index - 1) - max(0, p.start - 1))}\n"
+                    for idx_i, p in enumerate(chunk, start=base_idx + i)
+                )
+
+        self.total_written += n
+        return n
+
+    def write_arrays(
+        self,
+        chrom: str,
+        strand_codes_or_str: str | NDArray[np.uint8] | NDArray[np.int64] | Sequence[str],
+        indices: NDArray[np.int64],
+        starts: NDArray[np.int64],
+        ends: NDArray[np.int64],
+        values: NDArray[np.float64],
+        stddevs: NDArray[np.float64],
+        heights: NDArray[np.float64],
+    ) -> int:
+        if self._fh is None:
+            raise RuntimeError("PeakStreamWriter must be used as an open context manager")
+        n = int(indices.size)
+        if n == 0:
+            return 0
+        fh = self._fh
+        fmt = self.fmt
+        step = self.chunk_size
+
+        is_const_strand = isinstance(strand_codes_or_str, str)
+        is_int_strand = (
+            not is_const_strand
+            and isinstance(strand_codes_or_str, np.ndarray)
+            and np.issubdtype(strand_codes_or_str.dtype, np.integer)
+        )
+
+        def _strand_slice(i: int, j: int) -> list[str]:
+            if is_const_strand:
+                return [strand_codes_or_str] * (j - i)  # type: ignore[list-item]
+            if is_int_strand:
+                return ["+" if c == 0 else "-" for c in strand_codes_or_str[i:j].tolist()]  # type: ignore[union-attr]
+            return [str(s) for s in strand_codes_or_str[i:j]]  # type: ignore[index]
+
+        if fmt == "gff":
+            for i in range(0, n, step):
+                j = min(n, i + step)
+                st_l = starts[i:j].tolist()
+                en_l = ends[i:j].tolist()
+                val_l = values[i:j].tolist()
+                sd_l = stddevs[i:j].tolist()
+                h_l = heights[i:j].tolist()
+                if is_const_strand:
+                    s_const = strand_codes_or_str
+                    fh.writelines(
+                        f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                        f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f}\n"
+                        for st, en, val, sd, h in zip(st_l, en_l, val_l, sd_l, h_l)
+                    )
+                else:
+                    str_l = _strand_slice(i, j)
+                    fh.writelines(
+                        f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                        f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f}\n"
+                        for st, en, val, s, sd, h in zip(st_l, en_l, val_l, str_l, sd_l, h_l)
+                    )
+        elif fmt == "txt":
+            for i in range(0, n, step):
+                j = min(n, i + step)
+                st_l = starts[i:j].tolist()
+                en_l = ends[i:j].tolist()
+                val_l = values[i:j].tolist()
+                if is_const_strand:
+                    s_const = strand_codes_or_str
+                    fh.writelines(
+                        f"{chrom}\t{s_const}\t{st}\t{en}\t{_format_score(val)}\n"
+                        for st, en, val in zip(st_l, en_l, val_l)
+                    )
+                else:
+                    str_l = _strand_slice(i, j)
+                    fh.writelines(
+                        f"{chrom}\t{s}\t{st}\t{en}\t{_format_score(val)}\n"
+                        for s, st, en, val in zip(str_l, st_l, en_l, val_l)
+                    )
+        elif fmt == "bed":
+            for i in range(0, n, step):
+                j = min(n, i + step)
+                st_l = starts[i:j].tolist()
+                en_l = ends[i:j].tolist()
+                val_l = values[i:j].tolist()
+                if is_const_strand:
+                    s_const = strand_codes_or_str
+                    fh.writelines(
+                        f"{chrom}\t{st - 1 if st > 1 else 0}\t{en}\t"
+                        f"{chrom}:{st}-{en}\t{_format_score(val)}\t{s_const}\n"
+                        for st, en, val in zip(st_l, en_l, val_l)
+                    )
+                else:
+                    str_l = _strand_slice(i, j)
+                    fh.writelines(
+                        f"{chrom}\t{st - 1 if st > 1 else 0}\t{en}\t"
+                        f"{chrom}:{st}-{en}\t{_format_score(val)}\t{s}\n"
+                        for st, en, val, s in zip(st_l, en_l, val_l, str_l)
+                    )
+        elif fmt == "narrowpeak":
+            base_idx = self.total_written + 1
+            for i in range(0, n, step):
+                j = min(n, i + step)
+                idx_l = indices[i:j].tolist()
+                st_l = starts[i:j].tolist()
+                en_l = ends[i:j].tolist()
+                val_l = values[i:j].tolist()
+                if is_const_strand:
+                    s_const = strand_codes_or_str
+                    fh.writelines(
+                        f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                        f"{min(1000, max(0, int(round(val))))}\t{s_const}\t"
+                        f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
+                        for pnum, (ix, st, en, val) in enumerate(
+                            zip(idx_l, st_l, en_l, val_l), start=base_idx + i
+                        )
+                    )
+                else:
+                    str_l = _strand_slice(i, j)
+                    fh.writelines(
+                        f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                        f"{min(1000, max(0, int(round(val))))}\t{s}\t"
+                        f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
+                        for pnum, (ix, st, en, val, s) in enumerate(
+                            zip(idx_l, st_l, en_l, val_l, str_l), start=base_idx + i
+                        )
+                    )
+
+        self.total_written += n
+        return n
+
+
 def write_called_peaks(
     peaks: Sequence[CalledPeak],
     output_path: str | Path,
@@ -1976,45 +2807,8 @@ def write_called_peaks(
 ) -> Path:
     """Write called peaks in `gff`, `bed`, `narrowpeak`, or `txt` format (plain or `.gz`)."""
     out = Path(output_path)
-    norm_fmt = fmt.lower()
-    if norm_fmt == "gff3":
-        norm_fmt = "gff"
-    if norm_fmt not in ("gff", "bed", "narrowpeak", "txt"):
-        raise ValueError(
-            f"Unsupported peak output format {fmt!r}; expected 'gff', 'bed', 'narrowpeak', or 'txt'"
-        )
-
-    with _open_text_write(out) as fh:
-        if norm_fmt == "gff":
-            fh.writelines(
-                f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{_format_score(p.value)}"
-                f"\t{p.strand}\t.\tstddev={p.stddev:.6f};height={p.height:.6f}\n"
-                for p in peaks
-            )
-        elif norm_fmt == "txt":
-            fh.write("chrom\tstrand\tstart\tend\tvalue\n")
-            fh.writelines(
-                f"{p.chrom}\t{p.strand}\t{p.start}\t{p.end}\t{_format_score(p.value)}\n"
-                for p in peaks
-            )
-        elif norm_fmt == "bed":
-            fh.writelines(
-                f"{p.chrom}\t{max(0, p.start - 1)}\t{p.end}\t"
-                f"{p.chrom}:{p.start}-{p.end}\t{_format_score(p.value)}\t{p.strand}\n"
-                for p in peaks
-            )
-        elif norm_fmt == "narrowpeak":
-            lines: list[str] = []
-            for idx_i, p in enumerate(peaks, start=1):
-                start0 = max(0, p.start - 1)
-                int_score = min(1000, max(0, int(round(p.value))))
-                peak_offset = max(0, (p.index - 1) - start0)
-                lines.append(
-                    f"{p.chrom}\t{start0}\t{p.end}\tpeak_{idx_i}\t{int_score}\t"
-                    f"{p.strand}\t{p.value:.6g}\t-1\t-1\t{peak_offset}\n"
-                )
-            fh.writelines(lines)
-
+    with PeakStreamWriter(out, fmt=fmt) as writer:
+        writer.write_peaks(peaks)
     return out
 
 

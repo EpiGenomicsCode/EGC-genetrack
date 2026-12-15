@@ -11,8 +11,13 @@ import numpy as np
 import pytest
 
 from genetrack.io import (
+    PeakStreamWriter,
+    ScIdxStreamWriter,
+    _has_alignment_index,
     _iter_bgzf_chunks,
+    _iter_sam_text,
     _iter_uncompressed_bam_stream,
+    _parse_bam_header,
     iter_bam_chromosomes,
     iter_reads_chromosomes,
     natural_chrom_key,
@@ -462,3 +467,328 @@ def test_scidx_and_peak_io_roundtrips(tmp_path: Path) -> None:
     assert len(rpeaks2) == 1
     assert rpeaks2[0].midpoint == 125
     assert rpeaks2[0].distance == 35
+
+
+# ---------------------------------------------------------------------------
+# Memory hardening: periodic compaction parity, indexed BAM without @HD SO,
+# and streaming output writers (PeakStreamWriter, ScIdxStreamWriter)
+# ---------------------------------------------------------------------------
+
+
+def test_periodic_compaction_parity_bam_scidx_bed_gff(tmp_path: Path) -> None:
+    """Periodic compaction (compact_threshold=25) matches default across all formats."""
+    rng = np.random.default_rng(2025)
+    seq = "A" * 50
+    qual = "I" * 50
+
+    # 1. Sorted BAM & SAM text (forces multiple compactions + boundary-straddling rev reads)
+    sam_sorted_lines = [
+        "@HD\tVN:1.6\tSO:coordinate",
+        "@SQ\tSN:chr1\tLN:50000",
+        "@SQ\tSN:chr2\tLN:50000",
+    ]
+    for chrom in ("chr1", "chr2"):
+        # Clustered positions with duplicates so compaction merges overlapping positions
+        raw_pos = np.sort(rng.integers(100, 1000, size=240))
+        for i, p in enumerate(raw_pos):
+            flag = 16 if (i % 2 == 1) else 0
+            cigar = "20M" if (i % 3 == 0) else "50M"
+            s = "A" * (20 if cigar == "20M" else 50)
+            q = "I" * len(s)
+            sam_sorted_lines.append(
+                f"sr_{chrom}_{i}\t{flag}\t{chrom}\t{int(p)}\t60\t{cigar}\t*\t0\t0\t{s}\t{q}"
+            )
+    sorted_bam = _sam_to_bam(
+        "\n".join(sam_sorted_lines) + "\n", tmp_path / "compact_sorted.bam", sort=True
+    )
+    sorted_sam = sorted_bam.with_suffix(".sam")
+
+    ref_sorted = _cr_to_dicts(list(iter_bam_chromosomes(sorted_bam)))
+    cmp_sorted = _cr_to_dicts(list(iter_bam_chromosomes(sorted_bam, compact_threshold=25)))
+    assert cmp_sorted == ref_sorted
+
+    # Also verify pure-Python BAM scanner + small chunks + compact_threshold=25
+    with sorted_bam.open("rb") as fh:
+        cmp_sorted_py = _cr_to_dicts(
+            list(
+                _iter_uncompressed_bam_stream(
+                    _iter_bgzf_chunks(fh, batch_target_bytes=4096),
+                    read_mode_id=0,
+                    min_mapq=0,
+                    reject_flags=0xF04,
+                    require_proper_pair=False,
+                    min_insert=-1,
+                    max_insert=-1,
+                    shift=0,
+                    chrom=None,
+                    use_numba=False,
+                    compact_threshold=25,
+                )
+            )
+        )
+    assert cmp_sorted_py == ref_sorted
+
+    # Verify _iter_sam_text on sorted SAM with compact_threshold=25
+    cmp_sam_sorted = _cr_to_dicts(
+        list(
+            _iter_sam_text(
+                sorted_sam,
+                read_mode_id=0,
+                min_mapq=0,
+                reject_flags=0xF04,
+                require_proper_pair=False,
+                min_insert=-1,
+                max_insert=-1,
+                shift=0,
+                chrom=None,
+                compact_threshold=25,
+            )
+        )
+    )
+    assert cmp_sam_sorted == ref_sorted
+
+    # 2. Unsorted / interleaved BAM & SAM text with compact_threshold=25
+    unsorted_records: list[str] = []
+    for i in range(260):
+        chrom = ("chr1", "chr2", "chr3")[i % 3]
+        p = int(rng.integers(50, 120))  # heavy duplicate positions
+        flag = 16 if (i % 2 == 1) else 0
+        unsorted_records.append(
+            f"ur_{i}\t{flag}\t{chrom}\t{p}\t60\t50M\t*\t0\t0\t{seq}\t{qual}"
+        )
+    rng.shuffle(unsorted_records)
+    unsorted_sam_text = (
+        "@HD\tVN:1.6\tSO:unsorted\n"
+        "@SQ\tSN:chr1\tLN:10000\n"
+        "@SQ\tSN:chr2\tLN:10000\n"
+        "@SQ\tSN:chr3\tLN:10000\n"
+        + "\n".join(unsorted_records)
+        + "\n"
+    )
+    unsorted_bam = _sam_to_bam(unsorted_sam_text, tmp_path / "compact_unsorted.bam", sort=False)
+    unsorted_sam = unsorted_bam.with_suffix(".sam")
+
+    ref_unsorted = _cr_to_dicts(list(iter_bam_chromosomes(unsorted_bam)))
+    cmp_unsorted = _cr_to_dicts(
+        list(iter_bam_chromosomes(unsorted_bam, compact_threshold=25))
+    )
+    assert cmp_unsorted == ref_unsorted
+
+    cmp_sam_unsorted = _cr_to_dicts(
+        list(
+            _iter_sam_text(
+                unsorted_sam,
+                read_mode_id=0,
+                min_mapq=0,
+                reject_flags=0xF04,
+                require_proper_pair=False,
+                min_insert=-1,
+                max_insert=-1,
+                shift=0,
+                chrom=None,
+                compact_threshold=25,
+            )
+        )
+    )
+    assert cmp_sam_unsorted == ref_unsorted
+
+    # 3. Unsorted / interleaved scIDX with duplicate coordinates across transitions
+    idx_lines = ["chrom\tindex\tforward\treverse\tvalue"]
+    for i in range(250):
+        chrom = ("chr1", "chr2", "chr1", "chr3")[i % 4]
+        p = int(rng.integers(10, 80))
+        f = int(rng.integers(0, 5))
+        r = int(rng.integers(0, 5))
+        idx_lines.append(f"{chrom}\t{p}\t{f}\t{r}\t{f + r}")
+    idx_path = tmp_path / "interleaved.scidx"
+    idx_path.write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
+
+    ref_idx = _cr_to_dicts(list(iter_reads_chromosomes(idx_path)))
+    cmp_idx = _cr_to_dicts(list(iter_reads_chromosomes(idx_path, compact_threshold=25)))
+    assert cmp_idx == ref_idx
+
+    # 4. Unsorted / interleaved BED with duplicate positions
+    bed_lines = ["track name=interleaved"]
+    for i in range(250):
+        chrom = ("chr2", "chr1", "chr2", "chr3")[i % 4]
+        s0 = int(rng.integers(10, 80))
+        strand = "-" if (i % 2 == 1) else "+"
+        bed_lines.append(f"{chrom}\t{s0}\t{s0 + 30}\tr{i}\t60\t{strand}")
+    bed_path = tmp_path / "interleaved.bed"
+    bed_path.write_text("\n".join(bed_lines) + "\n", encoding="utf-8")
+
+    ref_bed = _cr_to_dicts(list(iter_reads_chromosomes(bed_path)))
+    cmp_bed = _cr_to_dicts(list(iter_reads_chromosomes(bed_path, compact_threshold=25)))
+    assert cmp_bed == ref_bed
+
+    # 5. Unsorted / interleaved GFF with '.' and float scores
+    gff_lines = ["##gff-version 3"]
+    for i in range(250):
+        chrom = ("chr1", "chr3", "chr2", "chr1")[i % 4]
+        st = int(rng.integers(10, 80))
+        strand = "-" if (i % 3 == 0) else "+"
+        score = "." if (i % 5 == 0) else f"{(i % 4) + 1.2:.1f}"
+        gff_lines.append(f"{chrom}\tsrc\tread\t{st}\t{st + 25}\t{score}\t{strand}\t.\tID={i}")
+    gff_path = tmp_path / "interleaved.gff"
+    gff_path.write_text("\n".join(gff_lines) + "\n", encoding="utf-8")
+
+    ref_gff = _cr_to_dicts(list(iter_reads_chromosomes(gff_path)))
+    cmp_gff = _cr_to_dicts(list(iter_reads_chromosomes(gff_path, compact_threshold=25)))
+    assert cmp_gff == ref_gff
+
+
+def test_indexed_bam_without_hd_so_coordinate_streams(tmp_path: Path) -> None:
+    """An indexed BAM lacking `@HD SO:coordinate` still streams per chromosome."""
+    samtools = _samtools()
+    seq = "ACGT" * 25  # 100 bp -> multi-BGZF blocks across chr1 and chr2
+    qual = "I" * 100
+    # Intentionally omit SO:coordinate (use SO:unknown) while records are coordinate-sorted
+    sam_lines = [
+        "@HD\tVN:1.6\tSO:unknown",
+        "@SQ\tSN:chr1\tLN:500000",
+        "@SQ\tSN:chr2\tLN:500000",
+    ]
+    for chrom in ("chr1", "chr2"):
+        for i in range(900):
+            pos1 = 100 + i * 50
+            sam_lines.append(
+                f"r_{chrom}_{i:04d}\t0\t{chrom}\t{pos1}\t60\t100M\t*\t0\t0\t{seq}\t{qual}"
+            )
+    bam = _sam_to_bam(
+        "\n".join(sam_lines) + "\n", tmp_path / "no_so_indexed.bam", sort=False, index=True
+    )
+    assert _has_alignment_index(bam)
+
+    # Confirm header itself does NOT declare SO:coordinate
+    with bam.open("rb") as fh:
+        _refs, header_sorted, _rem = _parse_bam_header(_iter_bgzf_chunks(fh, batch_target_bytes=16384))
+    assert header_sorted is False
+
+    # Prove streaming: with has_index=True, chr1 is yielded BEFORE all chunks are consumed!
+    with bam.open("rb") as fh:
+        all_chunks = list(_iter_bgzf_chunks(fh, batch_target_bytes=16384))
+    assert len(all_chunks) >= 6
+
+    consumed_streaming = 0
+
+    def _counting_chunks():
+        nonlocal consumed_streaming
+        for ch in all_chunks:
+            consumed_streaming += 1
+            yield ch
+
+    stream_gen = _iter_uncompressed_bam_stream(
+        _counting_chunks(),
+        read_mode_id=0,
+        min_mapq=0,
+        reject_flags=0xF04,
+        require_proper_pair=False,
+        min_insert=-1,
+        max_insert=-1,
+        shift=0,
+        chrom=None,
+        has_index=True,
+    )
+    first_cr = next(stream_gen)
+    assert first_cr.chrom == "chr1"
+    assert first_cr.fwd_pos.size == 900
+    assert consumed_streaming < len(all_chunks), (
+        f"Expected chr1 to stream before EOF, but consumed {consumed_streaming}/{len(all_chunks)} chunks"
+    )
+    rest = list(stream_gen)
+    assert len(rest) == 1 and rest[0].chrom == "chr2" and rest[0].fwd_pos.size == 900
+
+    # End-to-end iter_bam_chromosomes detects the .bai automatically
+    crs = list(iter_bam_chromosomes(bam))
+    assert [c.chrom for c in crs] == ["chr1", "chr2"]
+    assert all(c.fwd_pos.size == 900 for c in crs)
+
+
+def test_streaming_writers_scidx_and_peaks(tmp_path: Path) -> None:
+    """ScIdxStreamWriter and PeakStreamWriter match bulk writers byte-for-byte."""
+    crs = [
+        ChromosomeReads(
+            chrom="chr1",
+            fwd_pos=np.array([10, 20, 30, 50, 70, 90, 110, 130], dtype=np.int64),
+            fwd_cnt=np.array([1, 2, 3, 4, 5, 6, 7, 8], dtype=np.int64),
+            rev_pos=np.array([15, 20, 40, 50, 80, 100, 130, 140], dtype=np.int64),
+            rev_cnt=np.array([9, 8, 7, 6, 5, 4, 3, 2], dtype=np.int64),
+        ),
+        ChromosomeReads(
+            chrom="chr2",
+            fwd_pos=np.array([5, 10], dtype=np.int64),
+            fwd_cnt=np.array([3, 4], dtype=np.int64),
+            rev_pos=np.empty(0, dtype=np.int64),
+            rev_cnt=np.empty(0, dtype=np.int64),
+        ),
+        ChromosomeReads(
+            chrom="chr3",
+            fwd_pos=np.empty(0, dtype=np.int64),
+            fwd_cnt=np.empty(0, dtype=np.int64),
+            rev_pos=np.array([25, 35], dtype=np.int64),
+            rev_cnt=np.array([6, 7], dtype=np.int64),
+        ),
+    ]
+    bulk_idx = write_scidx(crs, tmp_path / "bulk.scidx")
+    stream_idx = tmp_path / "stream.scidx"
+    with ScIdxStreamWriter(stream_idx, include_header=True, chunk_size=3) as sw:
+        for cr in crs:
+            sw.write_chromosome(cr)
+    assert stream_idx.read_bytes() == bulk_idx.read_bytes()
+
+    # PeakStreamWriter: write_peaks vs write_arrays across all formats + running narrowPeak index
+    peaks_c1 = [
+        CalledPeak("chr1", "+", 100, 90, 110, 20.0, stddev=1.5, height=2.25),
+        CalledPeak("chr1", "-", 105, 95, 115, 18.5, stddev=2.0, height=1.75),
+    ]
+    peaks_c2 = [
+        CalledPeak("chr2", "+", 5, 1, 15, 1200.0, stddev=0.5, height=99.125),
+        CalledPeak("chr2", "-", 200, 190, 210, 7.0, stddev=0.0, height=0.8),
+    ]
+    all_peaks = peaks_c1 + peaks_c2
+
+    for fmt, ext in [
+        ("gff", "gff"),
+        ("gff3", "gff3"),
+        ("bed", "bed"),
+        ("narrowpeak", "narrowPeak"),
+        ("txt", "txt"),
+    ]:
+        bulk_p = write_called_peaks(all_peaks, tmp_path / f"bulk.{ext}", fmt=fmt)
+
+        # write_peaks streamed per chromosome
+        sp_path = tmp_path / f"stream_peaks.{ext}"
+        with PeakStreamWriter(sp_path, fmt=fmt, chunk_size=1) as pw:
+            n1 = pw.write_peaks(peaks_c1)
+            n2 = pw.write_peaks(peaks_c2)
+            assert n1 == 2 and n2 == 2
+            assert pw.total_written == 4
+        assert sp_path.read_bytes() == bulk_p.read_bytes()
+
+        # write_arrays streamed per chromosome (uint8 strand codes 0='+', 1='-')
+        sa_path = tmp_path / f"stream_arrays.{ext}"
+        with PeakStreamWriter(sa_path, fmt=fmt, chunk_size=1) as pw:
+            for chrom, p_list in (("chr1", peaks_c1), ("chr2", peaks_c2)):
+                pw.write_arrays(
+                    chrom,
+                    np.array([0 if p.strand == "+" else 1 for p in p_list], dtype=np.uint8),
+                    np.array([p.index for p in p_list], dtype=np.int64),
+                    np.array([p.start for p in p_list], dtype=np.int64),
+                    np.array([p.end for p in p_list], dtype=np.int64),
+                    np.array([p.value for p in p_list], dtype=np.float64),
+                    np.array([p.stddev for p in p_list], dtype=np.float64),
+                    np.array([p.height for p in p_list], dtype=np.float64),
+                )
+            assert pw.total_written == 4
+        assert sa_path.read_bytes() == bulk_p.read_bytes()
+
+        if fmt == "narrowpeak":
+            lines = sa_path.read_text(encoding="utf-8").splitlines()
+            names = [ln.split("\t")[3] for ln in lines]
+            assert names == ["peak_1", "peak_2", "peak_3", "peak_4"]
+
+    # Gzipped PeakStreamWriter roundtrip
+    gz_path = tmp_path / "stream.gff.gz"
+    with PeakStreamWriter(gz_path, fmt="gff") as pw:
+        pw.write_peaks(all_peaks)
+    assert len(read_called_peaks(gz_path)) == 4

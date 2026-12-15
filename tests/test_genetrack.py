@@ -6,16 +6,21 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 
 import numpy as np
 import pytest
 
 from genetrack.caller import (
+    _HAS_NUMBA,
     _call_peaks_strand,
+    _call_peaks_strand_arrays,
+    _exclude_and_score_candidates_python,
     build_gaussian_kernel,
     call_peaks_chromosome,
     call_peaks_file,
+    stream_peaks_file,
 )
 from genetrack.io import read_called_peaks, write_scidx
 from genetrack.models import ChromosomeReads
@@ -448,4 +453,285 @@ def test_numba_and_numpy_caller_exact_parity() -> None:
             assert a.value == b.value
             assert a.height == pytest.approx(b.height, rel=1e-12, abs=1e-12)
             assert a.stddev == pytest.approx(b.stddev, rel=1e-12, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Ultra-wide island parity, streaming byte-identity, and dense chr1 max RSS
+# ---------------------------------------------------------------------------
+
+
+def test_ultra_wide_island_numba_vs_python_exact_parity() -> None:
+    """Ultra-wide island (> 65,536 bp) Numba path matches pure-Python reference exactly."""
+    rng = np.random.default_rng(31415)
+    # Continuous active island spanning 140,000 bp (>> _NUMBA_ISLAND_MAX_SPAN = 65,536)
+    # with dense spacing (15 bp), flat plateaus, tight shoulders, and varying depths.
+    base_pos = np.arange(1000, 141_000, 15, dtype=np.int64)
+    # Add extra closely spaced shoulder/plateau positions within the island
+    extra_pos = np.array(
+        [1001, 2005, 2006, 50_000, 50_008, 50_015, 99_995, 100_000, 100_005],
+        dtype=np.int64,
+    )
+    pos = np.unique(np.concatenate([base_pos, extra_pos]))
+    cnt = rng.integers(1, 30, size=pos.size, dtype=np.int64)
+
+    kernel, hw = build_gaussian_kernel(5.0)
+
+    for legacy_excl in (False, True):
+        # Test both full-island and forced sub-chunking (chunk_size_bp=40_000)
+        for csize in (10_000_000, 40_000):
+            p_nb = _call_peaks_strand(
+                "chr1",
+                "+",
+                pos,
+                cnt,
+                kernel=kernel,
+                half_width=hw,
+                exclusion=20,
+                pos_w=10,
+                neg_w=10,
+                min_reads=2.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=csize,
+                _use_numba=True,
+            )
+            p_py = _call_peaks_strand(
+                "chr1",
+                "+",
+                pos,
+                cnt,
+                kernel=kernel,
+                half_width=hw,
+                exclusion=20,
+                pos_w=10,
+                neg_w=10,
+                min_reads=2.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=csize,
+                _use_numba=False,
+            )
+            assert len(p_nb) > 2000
+            assert len(p_nb) == len(p_py)
+            for a, b in zip(p_nb, p_py):
+                assert a.index == b.index
+                assert a.start == b.start
+                assert a.end == b.end
+                assert a.value == b.value
+                assert a.height == pytest.approx(b.height, rel=1e-12, abs=1e-12)
+                assert a.stddev == pytest.approx(b.stddev, rel=1e-12, abs=1e-12)
+
+            # Verify _call_peaks_strand_arrays matches _call_peaks_strand exactly
+            arrs = _call_peaks_strand_arrays(
+                pos,
+                cnt,
+                kernel=kernel,
+                half_width=hw,
+                exclusion=20,
+                pos_w=10,
+                neg_w=10,
+                min_reads=2.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=csize,
+                _use_numba=True,
+            )
+            indices, starts, ends, values, stddevs, heights = arrs
+            assert indices.size == len(p_nb)
+            assert np.array_equal(indices, np.array([p.index for p in p_nb], dtype=np.int64))
+            assert np.array_equal(starts, np.array([p.start for p in p_nb], dtype=np.int64))
+            assert np.array_equal(ends, np.array([p.end for p in p_nb], dtype=np.int64))
+            assert np.allclose(values, [p.value for p in p_nb], rtol=0, atol=0)
+            assert np.allclose(stddevs, [p.stddev for p in p_nb], rtol=1e-12, atol=1e-12)
+            assert np.allclose(heights, [p.height for p in p_nb], rtol=1e-12, atol=1e-12)
+
+    if _HAS_NUMBA:
+        from genetrack.caller import _exclude_and_score_candidates_numba
+
+        cand_pos = np.array([1000, 1005, 1008, 1015, 1050, 1055], dtype=np.int64)
+        cand_h = np.array([3.5, 2.0, 2.0, 4.0, 1.5, 1.5], dtype=np.float64)
+        isl_pos = np.array([998, 1000, 1005, 1008, 1015, 1050, 1055, 1058], dtype=np.int64)
+        isl_cnt = np.array([4, 10, 3, 5, 12, 2, 6, 3], dtype=np.int64)
+        for legacy_excl in (False, True):
+            r_nb = _exclude_and_score_candidates_numba(
+                cand_pos, cand_h, isl_pos, isl_cnt, 10, 10, 10, 1.0, legacy_excl
+            )
+            r_py = _exclude_and_score_candidates_python(
+                cand_pos, cand_h, isl_pos, isl_cnt, 10, 10, 10, 1.0, legacy_excl
+            )
+            for a, b in zip(r_nb, r_py):
+                assert np.allclose(a, b, rtol=1e-12, atol=1e-12)
+
+
+def test_stream_peaks_file_and_collect_false_byte_identical(tmp_path: Path) -> None:
+    """stream_peaks_file and call_peaks_file(collect_peaks=False) match collect_peaks=True byte-for-byte."""
+    rng = np.random.default_rng(999)
+
+    # Multi-chromosome dataset combining:
+    # - chr1: small islands, coordinate-1 clamping, exact (start, end) + vs - ties
+    # - chr2: wide contiguous island (> 70,000 bp) on both strands
+    # - chr3: reverse-only reads
+    wide_f = np.arange(500, 75_500, 25, dtype=np.int64)
+    wide_r = np.arange(512, 75_512, 25, dtype=np.int64)
+    crs = [
+        ChromosomeReads(
+            chrom="chr1",
+            fwd_pos=np.array([2, 100, 102, 500, 1000, 1008, 1015], dtype=np.int64),
+            fwd_cnt=np.array([15, 10, 8, 25, 10, 4, 7], dtype=np.int64),
+            rev_pos=np.array([2, 100, 102, 535, 1000, 1030], dtype=np.int64),
+            rev_cnt=np.array([12, 9, 7, 20, 10, 18], dtype=np.int64),
+        ),
+        ChromosomeReads(
+            chrom="chr2",
+            fwd_pos=wide_f,
+            fwd_cnt=rng.integers(2, 20, size=wide_f.size, dtype=np.int64),
+            rev_pos=wide_r,
+            rev_cnt=rng.integers(2, 20, size=wide_r.size, dtype=np.int64),
+        ),
+        ChromosomeReads(
+            chrom="chr3",
+            fwd_pos=np.empty(0, dtype=np.int64),
+            fwd_cnt=np.empty(0, dtype=np.int64),
+            rev_pos=np.array([200, 205, 800], dtype=np.int64),
+            rev_cnt=np.array([10, 12, 9], dtype=np.int64),
+        ),
+    ]
+    input_idx = write_scidx(crs, tmp_path / "multi_chrom.scidx")
+
+    for fmt, ext in [
+        ("gff", "gff"),
+        ("bed", "bed"),
+        ("narrowpeak", "narrowPeak"),
+        ("txt", "txt"),
+    ]:
+        dir_collect = tmp_path / f"dir_collect_{ext}"
+        dir_cf = tmp_path / f"dir_cf_{ext}"
+        dir_stream = tmp_path / f"dir_stream_{ext}"
+        out_collect = dir_collect / f"peaks.{ext}"
+        out_cf = dir_cf / f"peaks.{ext}"
+        out_stream = dir_stream / f"peaks.{ext}"
+
+        idx_collect = dir_collect / "exported.scidx"
+        idx_cf = dir_cf / "exported.scidx"
+        idx_stream = dir_stream / "exported.scidx"
+
+        do_bg = fmt == "gff"
+        p_col, peaks_col = call_peaks_file(
+            input_idx,
+            output_path=out_collect,
+            sigma=5.0,
+            exclusion=20,
+            up_width=8,
+            down_width=14,
+            min_reads=2.0,
+            fmt=fmt,
+            write_bedgraph=do_bg,
+            export_idx=idx_collect,
+            collect_peaks=True,
+        )
+        p_cf, peaks_cf = call_peaks_file(
+            input_idx,
+            output_path=out_cf,
+            sigma=5.0,
+            exclusion=20,
+            up_width=8,
+            down_width=14,
+            min_reads=2.0,
+            fmt=fmt,
+            write_bedgraph=do_bg,
+            export_idx=idx_cf,
+            collect_peaks=False,
+        )
+        p_st, n_st = stream_peaks_file(
+            input_idx,
+            output_path=out_stream,
+            sigma=5.0,
+            exclusion=20,
+            up_width=8,
+            down_width=14,
+            min_reads=2.0,
+            fmt=fmt,
+            write_bedgraph=do_bg,
+            export_idx=idx_stream,
+        )
+
+        assert p_col == out_collect
+        assert p_cf == out_cf and peaks_cf == []
+        assert p_st == out_stream and n_st == len(peaks_col) and n_st > 4000
+
+        # Byte-for-byte peak output identity
+        ref_bytes = out_collect.read_bytes()
+        assert out_cf.read_bytes() == ref_bytes
+        assert out_stream.read_bytes() == ref_bytes
+
+        # Byte-for-byte export_idx identity
+        idx_ref_bytes = idx_collect.read_bytes()
+        assert idx_cf.read_bytes() == idx_ref_bytes
+        assert idx_stream.read_bytes() == idx_ref_bytes
+
+        # Byte-for-byte bedGraph identity (including track header!)
+        if do_bg:
+            for suffix in ("_plus.bedGraph", "_minus.bedGraph"):
+                bg_ref = (dir_collect / f"peaks{suffix}").read_bytes()
+                assert (dir_cf / f"peaks{suffix}").read_bytes() == bg_ref
+                assert (dir_stream / f"peaks{suffix}").read_bytes() == bg_ref
+
+        if fmt == "narrowpeak":
+            lines = out_stream.read_text(encoding="utf-8").splitlines()
+            assert len(lines) == n_st
+            assert lines[0].split("\t")[3] == "peak_1"
+            assert lines[-1].split("\t")[3] == f"peak_{n_st}"
+
+
+def test_ultra_dense_chr1_streaming_max_rss_bounded(tmp_path: Path) -> None:
+    """Dense 249 Mb chr1 (~9.9M unique positions, contiguous island) stays well under 750 MB RSS."""
+    out_gff = tmp_path / "dense_chr1.gff"
+    dummy_input = tmp_path / "dense_chr1.scidx"
+    dummy_input.write_text("chrom\tindex\tforward\treverse\tvalue\n", encoding="utf-8")
+
+    script = f"""
+import resource, sys
+from pathlib import Path
+from unittest.mock import patch
+import numpy as np
+from genetrack.caller import stream_peaks_file
+from genetrack.models import ChromosomeReads
+
+def _fake_iter(*_args, **_kwargs):
+    # ~9.96M unique positions spanning 249 Mb as one contiguous active island on both strands
+    f_pos = np.arange(1, 249_000_000, 50, dtype=np.int64)
+    f_cnt = np.full(f_pos.size, 5, dtype=np.int64)
+    r_pos = np.arange(26, 249_000_000, 50, dtype=np.int64)
+    r_cnt = np.full(r_pos.size, 4, dtype=np.int64)
+    yield ChromosomeReads(chrom="chr1", fwd_pos=f_pos, fwd_cnt=f_cnt, rev_pos=r_pos, rev_cnt=r_cnt)
+
+with patch("genetrack.caller.iter_reads_chromosomes", side_effect=_fake_iter):
+    out_p, n_written = stream_peaks_file(
+        Path({str(dummy_input)!r}),
+        output_path=Path({str(out_gff)!r}),
+        sigma=5.0,
+        exclusion=20,
+        min_reads=1.0,
+        fmt="gff",
+    )
+
+ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+max_rss_mb = ru / (1024 * 1024) if sys.platform == "darwin" else ru / 1024
+print(f"RESULT {{n_written}} {{max_rss_mb:.2f}}")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result_lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+    assert len(result_lines) == 1, f"Unexpected subprocess output:\n{proc.stdout}\n{proc.stderr}"
+    _, n_str, rss_str = result_lines[0].split()
+    n_written = int(n_str)
+    max_rss_mb = float(rss_str)
+
+    assert n_written == 9_960_000
+    assert out_gff.is_file() and out_gff.stat().st_size > 0
+    assert max_rss_mb < 750.0, (
+        f"Ultra-dense 249 Mb chr1 streaming exceeded 750 MB RSS limit: {max_rss_mb:.1f} MB"
+    )
+
 
