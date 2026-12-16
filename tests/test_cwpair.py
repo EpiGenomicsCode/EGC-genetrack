@@ -167,6 +167,12 @@ def test_pair_peaks_rejects_invalid_arguments() -> None:
         pair_peaks([], binsize=0)
     with pytest.raises(ValueError, match="threshold"):
         pair_peaks([], threshold=-1.0)
+    with pytest.raises(ValueError, match="pair_threshold"):
+        pair_peaks([], pair_threshold=-0.5)
+    with pytest.raises(ValueError, match="max_qvalue"):
+        pair_peaks([], max_qvalue=0.0)
+    with pytest.raises(ValueError, match="max_qvalue"):
+        pair_peaks([], max_qvalue=1.5)
     with pytest.raises(ValueError, match="sort_chrom"):
         pair_peaks([], sort_chrom="invalid")
     with pytest.raises(ValueError, match="sort_score"):
@@ -197,7 +203,7 @@ def test_bug1_headerless_gff_row1_retained(tmp_path: Path) -> None:
     assert peaks[0].stddev == pytest.approx(1.12)
     assert peaks[0].height == pytest.approx(8.5)
 
-    res = pair_peaks(peaks, method="mode")
+    res = pair_peaks(peaks, method="mode", legacy=True)
     assert len(res.pairs) == 2
     assert len(res.orphans) == 0
     assert res.pairs[0].chrom == "chr1"
@@ -571,8 +577,8 @@ def test_bug6_relative_and_absolute_filtering(tmp_path: Path) -> None:
         + "\n",
         encoding="utf-8",
     )
-    st_rel = process_cwpair_file(in_gff, threshold=0.25, generate_plots=False)
-    st_abs = process_cwpair_file(in_gff, threshold=50.0, generate_plots=False)
+    st_rel = process_cwpair_file(in_gff, threshold=0.25, generate_plots=False, legacy=True)
+    st_abs = process_cwpair_file(in_gff, threshold=50.0, generate_plots=False, legacy=True)
     assert Path(st_rel[0]["output_dir"]).name == "cwpair_output_mode_f25u50d100b1"
     assert Path(st_abs[0]["output_dir"]).name == "cwpair_output_mode_fa50u50d100b1"
 
@@ -1168,7 +1174,7 @@ def test_gff_index_summit_preservation_asymmetric_clamped_and_legacy_odd(tmp_pat
     assert peaks[3].midpoint == 38
     assert peaks[3].center2 == 76
 
-    res = pair_peaks(peaks, method="mode", up_distance=50, down_distance=100)
+    res = pair_peaks(peaks, method="mode", up_distance=50, down_distance=100, legacy=True)
     assert res.preview_mode == 35
     assert res.final_mode == 35
     assert len(res.pairs) == 2
@@ -1241,7 +1247,7 @@ def test_zero_length_bed_parsing_and_low_memory_parity(tmp_path: Path) -> None:
     assert (peaks[0].start, peaks[0].end, peaks[0].midpoint, peaks[0].center2) == (100, 100, 100, 200)
     assert (peaks[1].start, peaks[1].end, peaks[1].midpoint, peaks[1].center2) == (135, 135, 135, 270)
 
-    res = pair_peaks(peaks, method="mode")
+    res = pair_peaks(peaks, method="mode", legacy=True)
     assert len(res.pairs) == 2
     assert res.pairs[0].cw_distance == 35
     assert res.pairs[0].midpoint == 117
@@ -1800,5 +1806,381 @@ def test_optimal_method_l1_degenerate_and_tie_rc_invariance(tmp_path: Path) -> N
         low_memory=False,
     )
     _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+
+# ---------------------------------------------------------------------------
+# 12. Modern Defaults, legacy=True Parity, bg= Parsing, and Post-Pairing Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_modern_defaults_and_legacy_flag(tmp_path: Path) -> None:
+    """Default pair_peaks/process_cwpair_file uses optimal + weighted_mode + unbiased_midpoint;
+    legacy=True reverts cleanly to 2011 defaults (mode, unweighted, floor midpoint).
+    """
+    peaks: list[CalledPeak] = []
+    # 30 low-count noise pairs at cw_distance = +10 (unweighted mode=10, weight=60)
+    for i in range(30):
+        base = 500 + i * 500
+        peaks.append(_mk_peak("chr1", "+", base - 10, base + 10, 2.0))
+        peaks.append(_mk_peak("chr1", "-", base, base + 20, 2.0))  # d = +10
+
+    # 8 high-signal anchor pairs at cw_distance = +35 (weighted mode=35, weight=800)
+    # First pair at W=20_000, C=20_035 -> sum_c2 = 80_070 -> /4 = 20017.5 -> 20018 (unbiased) vs 20017 (legacy)
+    for i in range(8):
+        base = 20_000 + i * 500
+        peaks.append(_mk_peak("chr1", "+", base - 10, base + 10, 100.0))
+        peaks.append(_mk_peak("chr1", "-", base + 25, base + 45, 100.0))  # d = +35
+
+    # Cardinality-stealing locus on chr2 (u=10, d=50):
+    # W1=100 (val=100), W2=120 (val=50), C2=105 (val=50, only valid for W1), C1=135 (val=50, valid for both)
+    peaks.extend(
+        [
+            _mk_peak("chr2", "+", 95, 105, 100.0),   # W1=100
+            _mk_peak("chr2", "+", 115, 125, 50.0),  # W2=120
+            _mk_peak("chr2", "-", 100, 110, 50.0),  # C2=105
+            _mk_peak("chr2", "-", 130, 140, 50.0),  # C1=135
+        ]
+    )
+
+    # 1) Modern defaults (no method/weighted_mode/unbiased_midpoint kwargs!)
+    res_modern = pair_peaks(peaks, up_distance=10, down_distance=50)
+    assert res_modern.method == "optimal"
+    assert res_modern.preview_mode == 35  # weighted_mode=True
+    anchor_modern = [p for p in res_modern.pairs if p.chrom == "chr1" and p.watson.midpoint == 20_000][0]
+    assert anchor_modern.midpoint == 20_018  # unbiased_midpoint=True (round half-to-even)
+    chr2_modern = [p for p in res_modern.pairs if p.chrom == "chr2"]
+    assert len(chr2_modern) == 2  # optimal avoids greedy stealing
+    assert {(p.watson.midpoint, p.crick.midpoint) for p in chr2_modern} == {(100, 105), (120, 135)}
+
+    # 2) legacy=True reverts to mode + unweighted + floor midpoint
+    res_legacy = pair_peaks(peaks, up_distance=10, down_distance=50, legacy=True)
+    assert res_legacy.method == "mode"
+    assert res_legacy.preview_mode == 10  # weighted_mode=False
+    anchor_legacy = [p for p in res_legacy.pairs if p.chrom == "chr1" and p.watson.midpoint == 20_000][0]
+    assert anchor_legacy.midpoint == 20_017  # unbiased_midpoint=False (floor)
+
+    # 3) Explicit overrides are honored under both legacy=False and legacy=True
+    res_override_modern = pair_peaks(
+        peaks,
+        method="closest",
+        up_distance=10,
+        down_distance=50,
+        weighted_mode=False,
+        unbiased_midpoint=False,
+    )
+    assert res_override_modern.method == "closest"
+    assert res_override_modern.preview_mode == 10
+    anchor_ov = [p for p in res_override_modern.pairs if p.chrom == "chr1" and p.watson.midpoint == 20_000][0]
+    assert anchor_ov.midpoint == 20_017
+
+    res_override_legacy = pair_peaks(
+        peaks,
+        method="optimal",
+        up_distance=10,
+        down_distance=50,
+        weighted_mode=True,
+        unbiased_midpoint=True,
+        legacy=True,
+    )
+    assert res_override_legacy.method == "optimal"
+    assert res_override_legacy.preview_mode == 35
+    assert [p.midpoint for p in res_override_legacy.pairs] == [p.midpoint for p in res_modern.pairs]
+
+    # 4) process_cwpair_file default output dir & low_memory parity for modern vs legacy
+    gff = tmp_path / "defaults.gff"
+    _write_gff_peaks(gff, peaks)
+    st_mod_lo = process_cwpair_file(
+        gff, up_distance=10, down_distance=50, generate_plots=False, low_memory=True
+    )
+    assert Path(st_mod_lo[0]["output_dir"]).name == "cwpair_output_optimal_f0u10d50b1"
+    st_mod_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "mod_hi",
+        up_distance=10,
+        down_distance=50,
+        generate_plots=False,
+        low_memory=False,
+    )
+    st_mod_lo2 = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "mod_lo",
+        up_distance=10,
+        down_distance=50,
+        generate_plots=False,
+        low_memory=True,
+    )
+    _assert_cwpair_outputs_identical(st_mod_lo2, st_mod_hi)
+
+    st_leg_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "leg_lo",
+        up_distance=10,
+        down_distance=50,
+        generate_plots=False,
+        low_memory=True,
+        legacy=True,
+    )
+    st_leg_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "leg_hi",
+        up_distance=10,
+        down_distance=50,
+        generate_plots=False,
+        low_memory=False,
+        legacy=True,
+    )
+    _assert_cwpair_outputs_identical(st_leg_lo, st_leg_hi)
+    assert st_leg_lo[0]["method"] == "mode"
+    assert st_leg_lo[0]["preview_mode"] == 10
+
+
+def test_gff_bg_parsing_and_compact_preservation(tmp_path: Path) -> None:
+    """Optional bg=<float> in GFF column 9 parses into CalledPeak.local_bg and
+    is preserved through compact columnar loading and threshold filtering.
+    """
+    gff = tmp_path / "with_bg.gff"
+    gff.write_text(
+        "chr1\tgenetrack\t.\t90\t110\t50.0\t+\t.\tstddev=1.1;height=9.2;index=100;bg=0.5000\n"
+        "chr1\tgenetrack\t.\t125\t145\t40.0\t-\t.\tstddev=1.0;index=135;BG=0.75\n"
+        "chr1\tgenetrack\t.\t490\t510\t10.0\t+\t.\tstddev=0.5\n"
+        "chr1\tgenetrack\t.\t525\t545\t12.0\t-\t.\tbg=1.25;stddev=0.6\n",
+        encoding="utf-8",
+    )
+
+    peaks = parse_peak_file(gff)
+    assert len(peaks) == 4
+    assert peaks[0].local_bg == pytest.approx(0.5)
+    assert peaks[1].local_bg == pytest.approx(0.75)
+    assert peaks[2].local_bg == -1.0
+    assert peaks[3].local_bg == pytest.approx(1.25)
+
+    cols, order = cwpair_mod._load_compact_peak_columns(gff)
+    assert order == ["chr1"]
+    w_s, w_e, w_c2, w_v, w_bg, c_s, c_e, c_c2, c_v, c_bg = cols["chr1"]
+    assert w_bg.tolist() == pytest.approx([0.5, -1.0])
+    assert c_bg.tolist() == pytest.approx([0.75, 1.25])
+
+    filt, filt_order = cwpair_mod._filter_compact_columns(cols, order, threshold=20.0, perc95=50.0)
+    assert filt_order == ["chr1"]
+    _, _, _, fw_v, fw_bg, _, _, _, fc_v, fc_bg = filt["chr1"]
+    assert fw_v.tolist() == [50.0]
+    assert fw_bg.tolist() == pytest.approx([0.5])
+    assert fc_v.tolist() == [40.0]
+    assert fc_bg.tolist() == pytest.approx([0.75])
+
+
+def _mk_bg_peak(
+    chrom: str,
+    strand: str,
+    mid: int,
+    value: float,
+    local_bg: float = -1.0,
+    half_width: int = 10,
+) -> CalledPeak:
+    return CalledPeak(
+        chrom=chrom,
+        strand=strand,
+        index=mid,
+        start=max(1, mid - half_width),
+        end=mid + half_width,
+        value=value,
+        explicit_index=True,
+        local_bg=local_bg,
+    )
+
+
+def _write_gff_with_bg(path: Path, peaks: list[CalledPeak]) -> None:
+    lines = []
+    for p in peaks:
+        attr = f"stddev=1.0;index={p.index}"
+        if p.local_bg >= 0.0:
+            attr += f";bg={p.local_bg:.6f}"
+        lines.append(
+            f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{p.value}\t{p.strand}\t.\t{attr}"
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_cross_strand_imbalance_rescue_post_pairing_filtering(tmp_path: Path) -> None:
+    """Strongly imbalanced (45 +, 2 -) pair amidst 30 (2 +, 2 -) noise pairs:
+    pre-pairing threshold=5 destroys it, whereas post-pairing pair_threshold=10
+    AND post-pairing max_qvalue=0.01 both recover it while eliminating all noise pairs.
+    """
+    peaks: list[CalledPeak] = [
+        # True strongly imbalanced pair at distance 35 bp on chr1
+        _mk_bg_peak("chr1", "+", 5000, 45.0, local_bg=0.5),
+        _mk_bg_peak("chr1", "-", 5035, 2.0, local_bg=0.5),
+    ]
+    # 30 random (2 +, 2 -) noise pairs across chr1 and chr2 at varied distances
+    noise_offsets = [10, 12, 15, 18, 20, 22, 25, 28, 30, 40, 42, 45, 50, 55, 60]
+    for i in range(30):
+        chrom = "chr1" if i < 15 else "chr2"
+        base = 10_000 + (i + 1) * 400
+        d = noise_offsets[i % len(noise_offsets)]
+        peaks.append(_mk_bg_peak(chrom, "+", base, 2.0, local_bg=0.5))
+        peaks.append(_mk_bg_peak(chrom, "-", base + d, 2.0, local_bg=0.5))
+
+    # 1) Pre-pairing single-strand threshold=5 destroys the (45, 2) pair (Crick 2 <= 5 dropped!)
+    res_pre = pair_peaks(peaks, threshold=5.0, up_distance=50, down_distance=100)
+    assert len(res_pre.pairs) == 0
+    assert len(res_pre.orphans) == 1
+    assert res_pre.orphans[0].value == 45.0
+
+    # 2) Permissive Stage-1 + post-pairing absolute pair_threshold=10 recovers (45, 2)
+    res_pt = pair_peaks(peaks, threshold=0.0, pair_threshold=10.0, up_distance=50, down_distance=100)
+    assert len(res_pt.pairs) == 1
+    assert res_pt.pairs[0].watson.value == 45.0
+    assert res_pt.pairs[0].crick.value == 2.0
+    assert res_pt.pairs[0].value == 47.0
+    assert res_pt.pairs[0].cw_distance == 35
+    # Sub-threshold rejected pairs are discarded, NOT added to orphans!
+    assert res_pt.orphans == []
+    assert res_pt.final_dist == {35: 1}
+    assert res_pt.final_mode == 35
+
+    # 3) Post-pairing relative pair_threshold=0.5 (with 2 strong pairs so pair_perc95 = 47.0 -> cutoff 23.5)
+    rel_peaks = peaks + [
+        _mk_bg_peak("chr2", "+", 5000, 45.0, local_bg=0.5),
+        _mk_bg_peak("chr2", "-", 5035, 2.0, local_bg=0.5),
+    ]
+    res_pt_rel = pair_peaks(
+        rel_peaks, threshold=0.0, pair_threshold=0.5, up_distance=50, down_distance=100
+    )
+    assert len(res_pt_rel.pairs) == 2
+    assert all(p.value == 47.0 for p in res_pt_rel.pairs)
+    assert res_pt_rel.orphans == []
+    assert res_pt_rel.final_mode == 35
+
+    # 4) Post-pairing max_qvalue=0.01 recovers (45, 2) while eliminating all 30 (2, 2) noise pairs
+    res_q = pair_peaks(peaks, threshold=0.0, max_qvalue=0.01, up_distance=50, down_distance=100)
+    assert len(res_q.pairs) == 1
+    p_true = res_q.pairs[0]
+    assert p_true.value == 47.0
+    assert p_true.cw_distance == 35
+    assert p_true.neg_log10_pvalue > 50.0
+    assert p_true.neg_log10_qvalue > 50.0
+    assert res_q.orphans == []
+    assert res_q.final_dist == {35: 1}
+    assert res_q.final_mode == 35
+
+    # 5) GFF summary formatting: ;pvalue=...;qvalue=... appended ONLY when stats are active
+    gff = tmp_path / "imbalance.gff"
+    _write_gff_with_bg(gff, peaks)
+
+    st_nostats = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "nostats",
+        pair_threshold=10.0,
+        generate_plots=False,
+        low_memory=True,
+    )
+    nostats_line = Path(st_nostats[0]["summary_file"]).read_text(encoding="utf-8").strip()
+    assert nostats_line.split("\t")[8] == "cw_distance=35"
+
+    st_q_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "q_lo",
+        max_qvalue=0.01,
+        generate_plots=False,
+        low_memory=True,
+    )
+    st_q_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "q_hi",
+        max_qvalue=0.01,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(st_q_lo, st_q_hi)
+    q_attr = Path(st_q_lo[0]["summary_file"]).read_text(encoding="utf-8").strip().split("\t")[8]
+    assert q_attr == (
+        f"cw_distance=35;pvalue={p_true.neg_log10_pvalue:.4f};qvalue={p_true.neg_log10_qvalue:.4f}"
+    )
+
+
+def test_fallback_peak_density_background_and_low_memory_parity(tmp_path: Path) -> None:
+    """When bg= is absent, multi-scale 1kb/5kb/10kb flanking + chrom baseline estimates
+    background cleanly (without self-inflation), and low_memory=True matches low_memory=False
+    byte-for-byte across pair_threshold, compute_stats, max_qvalue, sort orders, and formats.
+    """
+    peaks: list[CalledPeak] = []
+    # Dense local noise background on chr1: 40 pairs of (2 +, 2 -) every 200 bp (8 kb span)
+    # -> 1 kb flanking window has ~4 pairs (~8 reads / 980 bp * 21 bp ~= 0.17 per strand)
+    # -> 5 kb / 10 kb windows include the dense background; plus a true (45 +, 2 -) pair at 4000
+    for i in range(40):
+        mid = 500 + i * 200
+        if mid == 4100:
+            continue  # leave clean room for the true imbalanced pair at 4100
+        d = 20 if i % 2 == 0 else 45
+        peaks.append(_mk_bg_peak("chr1", "+", mid, 2.0, local_bg=-1.0))
+        peaks.append(_mk_bg_peak("chr1", "-", mid + d, 2.0, local_bg=-1.0))
+
+    # True strongly imbalanced pair on chr1 (45 +, 2 -) at d=+35 (NO bg=!)
+    peaks.append(_mk_bg_peak("chr1", "+", 4100, 45.0, local_bg=-1.0))
+    peaks.append(_mk_bg_peak("chr1", "-", 4135, 2.0, local_bg=-1.0))
+    # Unpaired orphan on chr1 (must remain an orphan regardless of post-filtering)
+    peaks.append(_mk_bg_peak("chr1", "+", 25_000, 12.0, local_bg=-1.0))
+
+    # chr2: 20 noise (2 +, 2 -) pairs + 1 strong (30 +, 30 -) true pair at d=+35 (NO bg=!)
+    for i in range(20):
+        mid = 1000 + i * 120
+        peaks.append(_mk_bg_peak("chr2", "+", mid, 2.0, local_bg=-1.0))
+        peaks.append(_mk_bg_peak("chr2", "-", mid + 15, 2.0, local_bg=-1.0))
+    peaks.append(_mk_bg_peak("chr2", "+", 15_000, 30.0, local_bg=-1.0))
+    peaks.append(_mk_bg_peak("chr2", "-", 15_035, 30.0, local_bg=-1.0))
+
+    # Verify fallback stats on pair_peaks
+    res_stats = pair_peaks(peaks, compute_stats=True)
+    assert len(res_stats.pairs) == 61
+    assert len(res_stats.orphans) == 1
+    assert all(p.neg_log10_pvalue >= 0.0 and p.neg_log10_qvalue >= 0.0 for p in res_stats.pairs)
+
+    true_pairs = [p for p in res_stats.pairs if p.value >= 40.0]
+    noise_pairs = [p for p in res_stats.pairs if p.value < 10.0]
+    assert len(true_pairs) == 2
+    assert len(noise_pairs) == 59
+    # True pairs have vastly stronger significance than noise pairs (self-reads excluded from flank!)
+    assert min(p.neg_log10_qvalue for p in true_pairs) > 40.0
+    assert max(p.neg_log10_qvalue for p in noise_pairs) < 4.0
+
+    # Verify max_qvalue filtering cleanly isolates the 2 true pairs and recomputes final_mode=35
+    res_q = pair_peaks(peaks, max_qvalue=1e-4)
+    assert len(res_q.pairs) == 2
+    assert {p.value for p in res_q.pairs} == {47.0, 60.0}
+    assert len(res_q.orphans) == 1  # rejected noise pairs NOT added to orphans!
+    assert res_q.final_dist == {35: 2}
+    assert res_q.final_mode == 35
+
+    # Verify exact byte-for-byte parity between low_memory=True and low_memory=False
+    gff = tmp_path / "fallback_bg.gff"
+    _write_gff_with_bg(gff, peaks)
+
+    cases: list[dict] = [
+        {"pair_threshold": 10.0, "compute_stats": False, "max_qvalue": None, "fmt": "gff", "sort_score": "none", "sort_chrom": "asc"},
+        {"pair_threshold": 0.5, "compute_stats": False, "max_qvalue": None, "fmt": "gff", "sort_score": "desc", "sort_chrom": "asc"},
+        {"pair_threshold": 1000.0, "compute_stats": True, "max_qvalue": None, "fmt": "gff", "sort_score": "none", "sort_chrom": "asc"},
+        {"pair_threshold": 0.0, "compute_stats": True, "max_qvalue": None, "fmt": "gff", "sort_score": "none", "sort_chrom": "desc"},
+        {"pair_threshold": 0.0, "compute_stats": True, "max_qvalue": None, "fmt": "gff", "sort_score": "desc", "sort_chrom": "none", "strict_gff3": True},
+        {"pair_threshold": 0.0, "compute_stats": False, "max_qvalue": 1e-4, "fmt": "gff", "sort_score": "none", "sort_chrom": "asc"},
+        {"pair_threshold": 0.0, "compute_stats": False, "max_qvalue": 1e-4, "fmt": "txt", "sort_score": "asc", "sort_chrom": "asc"},
+        {"threshold": 1.0, "pair_threshold": 10.0, "compute_stats": True, "max_qvalue": 1e-4, "fmt": "gff", "sort_score": "desc", "sort_chrom": "asc", "method": "all"},
+    ]
+    for idx, kwargs in enumerate(cases):
+        st_lo = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"par_lo_{idx}",
+            generate_plots=False,
+            low_memory=True,
+            **kwargs,
+        )
+        st_hi = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"par_hi_{idx}",
+            generate_plots=False,
+            low_memory=False,
+            **kwargs,
+        )
+        _assert_cwpair_outputs_identical(st_lo, st_hi)
+
 
 

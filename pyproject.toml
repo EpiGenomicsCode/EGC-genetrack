@@ -28,7 +28,6 @@ dev = ["pytest>=8.0"]
 genetrack = "genetrack.cli:genetrack_main"
 cwpair = "genetrack.cli:cwpair_main"
 repmatch = "genetrack.cli:repmatch_main"
-gff2repmatch = "genetrack.cli:gff2repmatch_main"
 egc-genetrack = "genetrack.cli:suite_main"
 
 [tool.setuptools.packages.find]

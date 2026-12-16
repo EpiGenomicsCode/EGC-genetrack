@@ -6,7 +6,6 @@ from .caller import (
     call_peaks_file,
     stream_peaks_file,
 )
-from .convert import convert_genetrack_to_repmatch_gff
 from .cwpair import (
     compute_perc95,
     pair_peaks,
@@ -98,6 +97,4 @@ __all__ = [
     "estimate_cwpair_resources",
     "estimate_repmatch_resources",
     "format_resource_report",
-    # Conversion
-    "convert_genetrack_to_repmatch_gff",
 ]

@@ -978,3 +978,132 @@ def test_gff_index_clamped_roundtrip_stats_and_zero_length_bed(tmp_path: Path) -
     assert len(rep_z) == 2
     assert rep_z[0].midpoint == 101
     assert rep_z[1].midpoint == 201
+
+
+def test_gff_local_bg_roundtrip_and_omission(tmp_path: Path) -> None:
+    """Verify GFF ;bg= serialization, ordering, roundtrip, and omission when local_bg < 0."""
+    # 1. Synthetic peaks with default local_bg=-1.0 omit ;bg=
+    synth_peaks = [
+        CalledPeak("chr1", "+", 100, 90, 110, 20.0, stddev=1.5, height=2.25),
+        CalledPeak("chr1", "-", 200, 190, 210, 15.0, stddev=1.0, height=1.75),
+    ]
+    no_bg_gff = write_called_peaks(synth_peaks, tmp_path / "no_bg.gff", fmt="gff")
+    no_bg_text = no_bg_gff.read_text(encoding="utf-8")
+    assert ";bg=" not in no_bg_text
+    no_bg_back = read_called_peaks(no_bg_gff)
+    assert [p.local_bg for p in no_bg_back] == [-1.0, -1.0]
+
+    # 2. Peaks with local_bg >= 0.0 (including 0.0) without p/q values, mixed with local_bg=-1.0
+    bg_only_peaks = [
+        CalledPeak("chr1", "+", 100, 90, 110, 25.0, stddev=1.2, height=3.5, local_bg=0.456789),
+        CalledPeak("chr1", "-", 200, 190, 210, 18.0, stddev=0.5, height=2.1, local_bg=0.0),
+        CalledPeak("chr1", "+", 300, 290, 310, 10.0, stddev=0.0, height=1.0, local_bg=-1.0),
+    ]
+    bg_bulk = write_called_peaks(bg_only_peaks, tmp_path / "bg_only_bulk.gff", fmt="gff")
+    bg_arr = tmp_path / "bg_only_arr.gff"
+    with PeakStreamWriter(bg_arr, fmt="gff") as pw:
+        pw.write_arrays(
+            "chr1",
+            np.array([0, 1, 0], dtype=np.uint8),
+            np.array([100, 200, 300], dtype=np.int64),
+            np.array([90, 190, 290], dtype=np.int64),
+            np.array([110, 210, 310], dtype=np.int64),
+            np.array([25.0, 18.0, 10.0], dtype=np.float64),
+            np.array([1.2, 0.5, 0.0], dtype=np.float64),
+            np.array([3.5, 2.1, 1.0], dtype=np.float64),
+            local_bgs=np.array([0.456789, 0.0, -1.0], dtype=np.float64),
+        )
+    assert bg_arr.read_bytes() == bg_bulk.read_bytes()
+
+    lines = bg_bulk.read_text(encoding="utf-8").splitlines()
+    assert lines[0].endswith(";index=100;bg=0.456789")
+    assert lines[1].endswith(";index=200;bg=0.000000")
+    assert lines[2].endswith(";index=300")
+    assert ";bg=" not in lines[2]
+
+    bg_back = read_called_peaks(bg_bulk)
+    assert bg_back[0].local_bg == pytest.approx(0.456789, abs=1e-6)
+    assert bg_back[1].local_bg == pytest.approx(0.0, abs=1e-6)
+    assert bg_back[2].local_bg == -1.0
+
+    # Constant-strand write_arrays with local_bgs matches write_peaks byte-for-byte
+    const_peaks = [
+        CalledPeak("chr1", "+", 50, 40, 60, 12.0, stddev=0.25, height=1.5, local_bg=1.25),
+        CalledPeak("chr1", "+", 150, 140, 160, 22.0, stddev=0.75, height=2.5, local_bg=-1.0),
+    ]
+    const_bulk = write_called_peaks(const_peaks, tmp_path / "const_bulk.gff", fmt="gff")
+    const_arr = tmp_path / "const_arr.gff"
+    with PeakStreamWriter(const_arr, fmt="gff") as pw:
+        pw.write_arrays(
+            "chr1",
+            "+",
+            np.array([50, 150], dtype=np.int64),
+            np.array([40, 140], dtype=np.int64),
+            np.array([60, 160], dtype=np.int64),
+            np.array([12.0, 22.0], dtype=np.float64),
+            np.array([0.25, 0.75], dtype=np.float64),
+            np.array([1.5, 2.5], dtype=np.float64),
+            local_bgs=np.array([1.25, -1.0], dtype=np.float64),
+        )
+    assert const_arr.read_bytes() == const_bulk.read_bytes()
+
+    # 3. Peaks with local_bg AND pvalue/qvalue: ;bg= appears after index= and before pvalue=
+    stats_bg_peaks = [
+        CalledPeak(
+            "chr1",
+            "+",
+            500,
+            490,
+            510,
+            50.0,
+            stddev=1.0,
+            height=4.0,
+            neg_log10_pvalue=25.1234,
+            neg_log10_qvalue=23.5678,
+            local_bg=0.875,
+        ),
+        CalledPeak(
+            "chr1",
+            "-",
+            600,
+            590,
+            610,
+            30.0,
+            stddev=1.5,
+            height=2.5,
+            neg_log10_pvalue=10.0,
+            neg_log10_qvalue=9.25,
+            local_bg=-1.0,
+        ),
+    ]
+    sb_bulk = write_called_peaks(stats_bg_peaks, tmp_path / "stats_bg_bulk.gff", fmt="gff")
+    sb_arr = tmp_path / "stats_bg_arr.gff"
+    with PeakStreamWriter(sb_arr, fmt="gff") as pw:
+        pw.write_arrays(
+            "chr1",
+            np.array([0, 1], dtype=np.uint8),
+            np.array([500, 600], dtype=np.int64),
+            np.array([490, 590], dtype=np.int64),
+            np.array([510, 610], dtype=np.int64),
+            np.array([50.0, 30.0], dtype=np.float64),
+            np.array([1.0, 1.5], dtype=np.float64),
+            np.array([4.0, 2.5], dtype=np.float64),
+            neg_log10_pvalues=np.array([25.1234, 10.0], dtype=np.float64),
+            neg_log10_qvalues=np.array([23.5678, 9.25], dtype=np.float64),
+            local_bgs=np.array([0.875, -1.0], dtype=np.float64),
+        )
+    assert sb_arr.read_bytes() == sb_bulk.read_bytes()
+
+    sb_lines = sb_bulk.read_text(encoding="utf-8").splitlines()
+    assert sb_lines[0].endswith(";index=500;bg=0.875000;pvalue=25.1234;qvalue=23.5678")
+    assert sb_lines[1].endswith(";index=600;pvalue=10.0000;qvalue=9.2500")
+    assert ";bg=" not in sb_lines[1]
+
+    sb_back = read_called_peaks(sb_bulk)
+    assert sb_back[0].local_bg == pytest.approx(0.875, abs=1e-6)
+    assert sb_back[0].neg_log10_pvalue == pytest.approx(25.1234, abs=1e-4)
+    assert sb_back[0].neg_log10_qvalue == pytest.approx(23.5678, abs=1e-4)
+    assert sb_back[1].local_bg == -1.0
+    assert sb_back[1].neg_log10_pvalue == pytest.approx(10.0, abs=1e-4)
+    assert sb_back[1].neg_log10_qvalue == pytest.approx(9.25, abs=1e-4)
+

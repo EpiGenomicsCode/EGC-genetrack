@@ -1,4 +1,4 @@
-"""Comprehensive test suite for genetrack.repmatch and genetrack.convert."""
+"""Comprehensive test suite for genetrack.repmatch."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from genetrack.convert import convert_genetrack_to_repmatch_gff
 from genetrack.models import MatchedGroup, RepMatchResult, ReplicatePeak
 from genetrack.repmatch import (
     discover_replicate_files,
@@ -139,8 +138,8 @@ def test_parse_bed6_file(tmp_path: Path) -> None:
 
 
 def test_two_replicate_closest_vs_largest() -> None:
-    # Rep 1 has peak at 100. Rep 2 has a closer weak peak (105, val=20)
-    # and a farther strong peak (130, val=500) within distance=50.
+    # Legacy sequential seeding (legacy=True): Rep 1 seeds first at 100.
+    # Rep 2 has a closer weak peak (105, val=20) and a farther strong peak (130, val=500).
     reps = {
         1: [_pk("chr1", 100, 100.0, 1, distance=30)],
         2: [
@@ -149,17 +148,31 @@ def test_two_replicate_closest_vs_largest() -> None:
         ],
     }
 
-    res_closest = match_replicates(reps, method="closest", distance=50, num_required=2)
+    res_closest = match_replicates(reps, method="closest", distance=50, num_required=2, legacy=True)
     assert len(res_closest.groups) == 1
     assert res_closest.groups[0].peaks[2].midpoint == 105
     assert len(res_closest.orphans) == 1
     assert res_closest.orphans[0].midpoint == 130
 
-    res_largest = match_replicates(reps, method="largest", distance=50, num_required=2)
+    res_largest = match_replicates(reps, method="largest", distance=50, num_required=2, legacy=True)
     assert len(res_largest.groups) == 1
     assert res_largest.groups[0].peaks[2].midpoint == 130
     assert len(res_largest.orphans) == 1
     assert res_largest.orphans[0].midpoint == 105
+
+    # Modern default (order_independent=True): when Rep 1's peak is the strongest seed,
+    # closest vs largest still distinguishes Rep 2's closer weak vs farther strong candidate.
+    reps_modern = {
+        1: [_pk("chr1", 100, 1000.0, 1, distance=30)],
+        2: [
+            _pk("chr1", 105, 20.0, 2, distance=32),
+            _pk("chr1", 130, 500.0, 2, distance=34),
+        ],
+    }
+    res_mod_closest = match_replicates(reps_modern, method="closest", distance=50, num_required=2)
+    assert res_mod_closest.groups[0].peaks[2].midpoint == 105
+    res_mod_largest = match_replicates(reps_modern, method="largest", distance=50, num_required=2)
+    assert res_mod_largest.groups[0].peaks[2].midpoint == 130
 
 
 def test_three_replicate_full_and_partial_matches_no_unboundlocal() -> None:
@@ -297,6 +310,7 @@ def test_median_ratio_normalization_key_and_summary_gff(tmp_path: Path) -> None:
         method="closest",
         distance=20,
         generate_plots=False,
+        legacy=True,
     )
     assert len(results) == 1
     res = results[0]
@@ -561,80 +575,7 @@ def test_invalid_arguments_raise() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. convert.py tests (legacy mode + recenter + strand-shifting + gz)
-# ---------------------------------------------------------------------------
-
-
-def test_convert_legacy_mode_matches_perl_script(tmp_path: Path) -> None:
-    src = tmp_path / "genetrack.gff"
-    dst = tmp_path / "repmatch_legacy.gff"
-    src.write_text(
-        "# comment\n"
-        "\n"
-        "chr1\tgenetrack\t.\t90\t110\t125.5\t+\t.\tstddev=2.1;height=30.0\n"
-        "chr1\tgenetrack\t.\t190\t210\t88.0\t-\t.\tstddev=1.8;height=22.0\n",
-        encoding="utf-8",
-    )
-
-    count = convert_genetrack_to_repmatch_gff(src, dst, fragment_size=40)
-    assert count == 2
-
-    lines = dst.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    assert lines[0] == "chr1\tgenetrack\t.\t90\t110\t125.5\t+\t.\tcw_distance=40"
-    assert lines[1] == "chr1\tgenetrack\t.\t190\t210\t88.0\t-\t.\tcw_distance=40"
-
-    # Output should parse cleanly via parse_replicate_file
-    parsed = parse_replicate_file(dst, replicate_id=1)
-    assert [p.midpoint for p in parsed] == [100, 200]
-    assert [p.distance for p in parsed] == [40, 40]
-
-
-def test_convert_recenter_and_shift_strands_with_clamping_and_gz(tmp_path: Path) -> None:
-    src = tmp_path / "genetrack.gff.gz"
-    _write_genetrack_gff(
-        src,
-        [
-            ("chr1", 90, 110, 100.0, "+"),   # center 100 -> +20 => 120..121
-            ("chr1", 130, 150, 95.0, "-"),   # center 140 -> -20 => 120..121
-            ("chr1", 5, 15, 50.0, "-"),      # center 10 -> -20 => clamped to 1..2
-            ("chr1", 200, 220, 75.0, "."),   # center 210 -> unshifted => 210..211
-        ],
-        gz=True,
-    )
-
-    # Recenter only (no strand shift)
-    dst_recenter = tmp_path / "recentered.gff"
-    n1 = convert_genetrack_to_repmatch_gff(
-        src, dst_recenter, fragment_size=40, recenter_to_midpoint=True
-    )
-    assert n1 == 4
-    rec_rows = [ln.split("\t") for ln in dst_recenter.read_text(encoding="utf-8").splitlines()]
-    assert [(int(r[3]), int(r[4]), r[8]) for r in rec_rows] == [
-        (100, 101, "cw_distance=40"),
-        (140, 141, "cw_distance=40"),
-        (10, 11, "cw_distance=40"),
-        (210, 211, "cw_distance=40"),
-    ]
-
-    # Shift strands + gzipped output
-    dst_shift = tmp_path / "shifted.gff.gz"
-    n2 = convert_genetrack_to_repmatch_gff(
-        src, dst_shift, fragment_size=40, shift_strands=True
-    )
-    assert n2 == 4
-    with gzip.open(dst_shift, "rt", encoding="utf-8") as fh:
-        shift_rows = [ln.strip().split("\t") for ln in fh if ln.strip()]
-    assert [(int(r[3]), int(r[4]), r[6], r[8]) for r in shift_rows] == [
-        (120, 121, "+", "cw_distance=40"),
-        (120, 121, "-", "cw_distance=40"),
-        (1, 2, "-", "cw_distance=40"),
-        (210, 211, ".", "cw_distance=40"),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# 5. Speed benchmark sanity check (DSU next-alive index)
+# 4. Speed benchmark sanity check (DSU next-alive index)
 # ---------------------------------------------------------------------------
 
 
@@ -680,16 +621,8 @@ def test_pdf_plots_on_zero_group_dataset_and_natural_chrom_order(tmp_path: Path)
     assert [ln.split("\t")[0] for ln in orphan_lines[1:]] == ["chr1", "chr2", "chr10", "chrX", "chrM"]
 
 
-def test_convert_empty_and_header_only_gff(tmp_path: Path) -> None:
-    src = tmp_path / "empty.gff"
-    dst = tmp_path / "out.gff"
-    src.write_text("# comment\nchrom\tsource\tfeat\tstart\tend\tscore\tstrand\tframe\tattrs\n", encoding="utf-8")
-    assert convert_genetrack_to_repmatch_gff(src, dst, fragment_size=50) == 0
-    assert dst.read_text(encoding="utf-8") == ""
-
-
 # ---------------------------------------------------------------------------
-# 6. Byte-for-byte parity tests: low_memory=True vs low_memory=False
+# 5. Byte-for-byte parity tests: low_memory=True vs low_memory=False
 # ---------------------------------------------------------------------------
 
 
@@ -1737,11 +1670,11 @@ def test_global_median_distance_uses_peakpeak_distance_not_cw_distance(tmp_path:
     _assert_repmatch_dirs_byte_identical(out_std, out_spool_plot, fmt="gff")
 
 
-def test_index_attr_zero_length_bed_and_strict_gff3_for_repmatch_and_convert(
+def test_index_attr_zero_length_bed_and_strict_gff3_for_repmatch(
     tmp_path: Path,
 ) -> None:
     """Verify GFF col-9 index= summit parsing, 0-length BED handling, and strict_gff3=True
-    for both repmatch and convert_genetrack_to_repmatch_gff across all 3 execution modes."""
+    for repmatch across all 3 execution modes without any external converter."""
     # Asymmetric GeneTrack GFF: [90, 120] has (start+end)//2 == 105, but explicit index=98!
     gt_gff1 = tmp_path / "gt1.gff"
     gt_gff2 = tmp_path / "gt2.gff"
@@ -1835,29 +1768,6 @@ def test_index_attr_zero_length_bed_and_strict_gff3_for_repmatch_and_convert(
     _assert_result_metadata_parity(res_std, res_sp)
     _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
     _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
-
-    # Test convert_genetrack_to_repmatch_gff with index= + recenter/shift + strict_gff3=True
-    conv_recenter = tmp_path / "conv_recenter.gff"
-    n_rec = convert_genetrack_to_repmatch_gff(
-        gt_gff1, conv_recenter, fragment_size=40, recenter_to_midpoint=True, strict_gff3=True
-    )
-    assert n_rec == 2
-    rec_lines = conv_recenter.read_text(encoding="utf-8").splitlines()
-    assert rec_lines[0] == "##gff-version 3"
-    # Row 1: index=98 -> 98..98; Row 2: no index -> (500+520)//2=510 -> 510..510
-    assert rec_lines[1].split("\t")[3:5] == ["98", "98"]
-    assert rec_lines[2].split("\t")[3:5] == ["510", "510"]
-
-    conv_shift = tmp_path / "conv_shift.gff"
-    n_sh = convert_genetrack_to_repmatch_gff(
-        gt_gff1, conv_shift, fragment_size=40, shift_strands=True, strict_gff3=True
-    )
-    assert n_sh == 2
-    sh_lines = conv_shift.read_text(encoding="utf-8").splitlines()
-    assert sh_lines[0] == "##gff-version 3"
-    # Row 1 (+): index=98 + 20 = 118 -> 118..118; Row 2 (-): 510 - 20 = 490 -> 490..490
-    assert sh_lines[1].split("\t")[3:5] == ["118", "118"]
-    assert sh_lines[2].split("\t")[3:5] == ["490", "490"]
 
 
 def test_mnar_shallow_replicate_normalization_legacy_vs_deseq_vs_shared(tmp_path: Path) -> None:
@@ -2152,6 +2062,7 @@ def test_missing_as_zero_penalizes_sporadic_2_of_5_peaks(tmp_path: Path) -> None
         num_required=2,
         missing_as_zero=False,
         generate_plots=False,
+        legacy=True,
     )
     by_mid_default = {g.midpoint: g.normalized_value for g in res_default[0].groups}
     assert by_mid_default[1000] == pytest.approx(100.0)
@@ -2169,6 +2080,7 @@ def test_missing_as_zero_penalizes_sporadic_2_of_5_peaks(tmp_path: Path) -> None
         missing_as_zero=True,
         generate_plots=False,
         low_memory=False,
+        legacy=True,
     )
     res_low = process_repmatch_files(
         files,
@@ -2179,6 +2091,7 @@ def test_missing_as_zero_penalizes_sporadic_2_of_5_peaks(tmp_path: Path) -> None
         generate_plots=False,
         low_memory=True,
         spool_threshold=10_000_000,
+        legacy=True,
     )
     res_sp = process_repmatch_files(
         files,
@@ -2189,6 +2102,7 @@ def test_missing_as_zero_penalizes_sporadic_2_of_5_peaks(tmp_path: Path) -> None
         generate_plots=False,
         low_memory=True,
         spool_threshold=0,
+        legacy=True,
     )
 
     by_mid_mz = {g.midpoint: g.normalized_value for g in res_std[0].groups}
@@ -2423,6 +2337,269 @@ def test_new_option_argument_validation(tmp_path: Path) -> None:
         process_repmatch_files([f1, f2], max_span=-5, generate_plots=False)
     with pytest.raises(ValueError, match="fdr_shift_bp"):
         process_repmatch_files([f1, f2], fdr_shift_bp=-1, generate_plots=False)
+
+
+# ---------------------------------------------------------------------------
+# 10. Modern defaults (legacy=False) vs legacy=True & 3-backend parity
+# ---------------------------------------------------------------------------
+
+
+def test_modern_defaults_deseq_and_order_independence_without_extra_flags(tmp_path: Path) -> None:
+    """Verify legacy=False (default) automatically uses DESeq2 normalization and
+    input-order-independent matching without any extra flags, while legacy=True
+    restores 2011 defaults and explicit overrides are always honored."""
+    import itertools
+
+    # Part A: DESeq2 normalization active by default on MNAR shallow-replicate cohort
+    f1 = tmp_path / "mnar_r1.gff"
+    f2 = tmp_path / "mnar_r2.gff"
+    f3 = tmp_path / "mnar_r3.gff"
+    rows1: list[tuple[str, int, float, int]] = []
+    rows2: list[tuple[str, int, float, int]] = []
+    rows3: list[tuple[str, int, float, int]] = []
+    for i in range(80):
+        pos = 1_000 + i * 200
+        val = 18.0 + (i % 5)
+        rows1.append(("chr1", pos, val, 30))
+        rows3.append(("chr1", pos + 1, val, 30))
+    for i in range(20):
+        pos = 50_000 + i * 200
+        rows1.append(("chr1", pos, 90.0, 30))
+        rows2.append(("chr1", pos + 1, 45.0, 30))
+        rows3.append(("chr1", pos + 2, 90.0, 30))
+    _write_cwpair_gff(f1, rows1)
+    _write_cwpair_gff(f2, rows2)
+    _write_cwpair_gff(f3, rows3)
+
+    # Default call (no normalization= flag): must automatically use DESeq2 (Rep 2 scale == 2.0)
+    out_default = tmp_path / "mnar_default"
+    process_repmatch_files(
+        [f1, f2, f3], output_dir=out_default, distance=10, num_required=2, generate_plots=False
+    )
+    default_scales = _parse_key_scales(out_default / "key.txt")
+    assert default_scales[1] == pytest.approx(1.0, rel=1e-5)
+    assert default_scales[2] == pytest.approx(2.0, rel=1e-5)
+    assert default_scales[3] == pytest.approx(1.0, rel=1e-5)
+
+    # Same check for match_replicates() with no extra flags
+    reps_mnar = {
+        1: parse_replicate_file(f1, 1),
+        2: parse_replicate_file(f2, 2),
+        3: parse_replicate_file(f3, 3),
+    }
+    res_mr_default = match_replicates(reps_mnar, distance=10, num_required=2)
+    strong_grp = [g for g in res_mr_default.groups if g.num_replicates == 3][0]
+    assert strong_grp.normalized_values[2] == pytest.approx(90.0, rel=1e-5)
+
+    # legacy=True restores 2011 median normalization (Rep 2 scale < 0.6)
+    out_legacy = tmp_path / "mnar_legacy"
+    process_repmatch_files(
+        [f1, f2, f3],
+        output_dir=out_legacy,
+        distance=10,
+        num_required=2,
+        generate_plots=False,
+        legacy=True,
+    )
+    legacy_scales = _parse_key_scales(out_legacy / "key.txt")
+    assert legacy_scales[2] < 0.6
+
+    # Explicit overrides work in both directions
+    out_override_leg = tmp_path / "mnar_override_leg"
+    process_repmatch_files(
+        [f1, f2, f3],
+        output_dir=out_override_leg,
+        distance=10,
+        num_required=2,
+        normalization="legacy",
+        generate_plots=False,
+        legacy=False,
+    )
+    assert _parse_key_scales(out_override_leg / "key.txt")[2] < 0.6
+
+    for explicit_norm in ("deseq", "shared"):
+        out_override_mod = tmp_path / f"mnar_override_{explicit_norm}"
+        process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_override_mod,
+            distance=10,
+            num_required=2,
+            normalization=explicit_norm,
+            generate_plots=False,
+            legacy=True,
+        )
+        assert _parse_key_scales(out_override_mod / "key.txt")[2] == pytest.approx(2.0, rel=1e-5)
+
+    # Part B: CLI-file-order independence active by default across all 6 permutations
+    perm_files = [tmp_path / f"ord_{name}.gff" for name in ("A", "B", "C")]
+    _write_cwpair_gff(
+        perm_files[0],
+        [("chr1", 100, 100.0, 30), ("chr1", 130, 60.0, 31), ("chr1", 500, 95.0, 25)],
+    )
+    _write_cwpair_gff(
+        perm_files[1],
+        [("chr1", 105, 20.0, 29), ("chr1", 132, 500.0, 33), ("chr1", 510, 110.0, 26)],
+    )
+    _write_cwpair_gff(
+        perm_files[2],
+        [("chr1", 118, 75.0, 32), ("chr1", 136, 90.0, 34), ("chr1", 505, 80.0, 27)],
+    )
+
+    baseline_groups: list[tuple[str, int, tuple[tuple[int, float, int], ...]]] | None = None
+    baseline_orphans: list[tuple[str, int, float, int]] | None = None
+    for idx, perm in enumerate(itertools.permutations([0, 1, 2])):
+        ordered = [perm_files[i] for i in perm]
+        res_p = process_repmatch_files(
+            ordered,
+            output_dir=tmp_path / f"perm_{idx}",
+            method="closest",
+            distance=35,
+            num_required=2,
+            generate_plots=False,
+        )[0]
+        sig_groups = [
+            (
+                g.chrom,
+                g.midpoint,
+                tuple(sorted((p.midpoint, p.value, p.distance) for p in g.peaks.values())),
+            )
+            for g in res_p.groups
+        ]
+        sig_orphans = sorted((o.chrom, o.midpoint, o.value, o.distance) for o in res_p.orphans)
+        if baseline_groups is None:
+            baseline_groups = sig_groups
+            baseline_orphans = sig_orphans
+        else:
+            assert sig_groups == baseline_groups
+            assert sig_orphans == baseline_orphans
+
+    # Explicit order_independent override works in both directions
+    order_sensitive = {
+        1: [_pk("chr1", 100, 100.0, 1, 30)],
+        2: [_pk("chr1", 105, 20.0, 2, 32), _pk("chr1", 130, 500.0, 2, 34)],
+    }
+    # Default (legacy=False) seeds 500.0 -> matches 130
+    assert match_replicates(order_sensitive, method="closest", distance=50).groups[0].peaks[2].midpoint == 130
+    # Explicit order_independent=False with legacy=False -> sequential seeding matches 105
+    assert (
+        match_replicates(
+            order_sensitive, method="closest", distance=50, order_independent=False, legacy=False
+        )
+        .groups[0]
+        .peaks[2]
+        .midpoint
+        == 105
+    )
+    # Explicit order_independent=True with legacy=True -> order-independent seeding matches 130
+    assert (
+        match_replicates(
+            order_sensitive, method="closest", distance=50, order_independent=True, legacy=True
+        )
+        .groups[0]
+        .peaks[2]
+        .midpoint
+        == 130
+    )
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_legacy_and_modern_default_three_backend_parity(tmp_path: Path, legacy: bool) -> None:
+    """Verify 100% parity across match_replicates, standard process_repmatch_files,
+    compact (low_memory=True), and disk-spooled (spool_threshold=0) backends under
+    both legacy=False (default) and legacy=True."""
+    files = [tmp_path / f"par_{legacy}_rep{r}.gff" for r in range(1, 4)]
+    rows1: list[tuple[str, int, float, int]] = []
+    rows2: list[tuple[str, int, float, int]] = []
+    rows3: list[tuple[str, int, float, int]] = []
+
+    # 25 weak 2-of-3 loci (Reps 1 & 3) + 25 strong 3-of-3 loci (Rep 2 at 0.5x depth)
+    for i in range(25):
+        p_weak = 1_000 + i * 200
+        rows1.append(("chr1", p_weak, 20.0 + (i % 5), 30))
+        rows3.append(("chr1", p_weak + 2, 20.0 + (i % 5), 30))
+
+        p_strong = 20_000 + i * 200
+        chrom = "chr1" if i < 15 else "chr2"
+        rows1.append((chrom, p_strong, 100.0 + (i % 7) * 5.0, 32))
+        rows2.append((chrom, p_strong + 3, 0.5 * (100.0 + (i % 7) * 5.0), 32))
+        rows3.append((chrom, p_strong + 5, 100.0 + (i % 7) * 5.0, 32))
+
+    # Order-sensitive competing peaks on chr2 (differs between legacy=False and legacy=True)
+    rows1.append(("chr2", 60_000, 100.0, 30))
+    rows2.append(("chr2", 60_005, 25.0, 30))
+    rows2.append(("chr2", 60_030, 500.0, 30))
+
+    # Orphans
+    rows1.append(("chr2", 90_000, 40.0, 30))
+    rows3.append(("chr2", 95_000, 45.0, 30))
+
+    _write_cwpair_gff(files[0], rows1)
+    _write_cwpair_gff(files[1], rows2)
+    _write_cwpair_gff(files[2], rows3)
+
+    out_std = tmp_path / f"out_std_{legacy}"
+    out_low = tmp_path / f"out_low_{legacy}"
+    out_sp = tmp_path / f"out_sp_{legacy}"
+    spool_tmp = tmp_path / f"spool_tmp_{legacy}"
+
+    common_kwargs = dict(
+        method="all",
+        distance=40,
+        distance_step=10,
+        num_required=2,
+        generate_plots=False,
+        legacy=legacy,
+    )
+    res_std = process_repmatch_files(files, output_dir=out_std, low_memory=False, **common_kwargs)
+    res_low = process_repmatch_files(
+        files,
+        output_dir=out_low,
+        low_memory=True,
+        spool_threshold=10_000_000,
+        **common_kwargs,
+    )
+    res_sp = process_repmatch_files(
+        files,
+        output_dir=out_sp,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+        **common_kwargs,
+    )
+    assert list(spool_tmp.iterdir()) == []
+
+    # Verify match_replicates() matches process_repmatch_files(low_memory=False) directly
+    reps = {r: parse_replicate_file(files[r - 1], r) for r in (1, 2, 3)}
+    for m_idx, m_name in enumerate(("closest", "largest")):
+        mr = match_replicates(
+            reps,
+            method=m_name,
+            distance=40,
+            distance_step=10,
+            num_required=2,
+            legacy=legacy,
+        )
+        assert mr.replicate_count_hist == res_std[m_idx].replicate_count_hist
+        assert mr.global_median == pytest.approx(res_std[m_idx].global_median)
+        assert mr.global_median_distance == pytest.approx(res_std[m_idx].global_median_distance)
+        assert len(mr.groups) == len(res_std[m_idx].groups)
+        assert [g.normalized_value for g in mr.groups] == [
+            pytest.approx(g.normalized_value) for g in res_std[m_idx].groups
+        ]
+
+    # Verify exact metadata and byte-for-byte file parity across standard, compact, and spooled
+    _assert_result_metadata_parity(res_std, res_low)
+    _assert_result_metadata_parity(res_std, res_sp)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff", methods=("closest", "largest"))
+    _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff", methods=("closest", "largest"))
+
+    # Confirm the legacy flag actually distinguishes modern DESeq2 vs 2011 legacy scales
+    scales = _parse_key_scales(out_std / "closest" / "key.txt")
+    if legacy:
+        assert scales[2] < 1.2
+    else:
+        assert scales[2] == pytest.approx(2.0, rel=1e-4)
+
 
 
 

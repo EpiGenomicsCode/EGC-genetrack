@@ -16,7 +16,6 @@ import pytest
 import genetrack
 from genetrack import (
     call_peaks_file,
-    convert_genetrack_to_repmatch_gff,
     iter_bam_chromosomes,
     iter_reads_chromosomes,
     match_replicates,
@@ -77,10 +76,11 @@ def test_public_api_exports() -> None:
         "estimate_cwpair_resources",
         "estimate_repmatch_resources",
         "format_resource_report",
-        "convert_genetrack_to_repmatch_gff",
     ]
     for sym in expected:
         assert hasattr(genetrack, sym), f"Missing export {sym} in genetrack.__init__"
+    assert not hasattr(genetrack, "convert_genetrack_to_repmatch_gff")
+    assert not (VENV_BIN / "gff2repmatch").exists()
 
 
 def test_toy_se_bam_matches_ground_truth_scidx_exactly(
@@ -197,13 +197,12 @@ def test_direct_genetrack_to_repmatch_without_cwpair(
     assert sum(1 for g in res.groups if g.num_replicates == 2) == 2
 
 
-def test_all_five_cli_entry_points_and_pipeline(
+def test_all_four_cli_entry_points_and_pipeline(
     toy_se_bam: Path,
-    toy_genetrack_gff: Path,
     toy_replicate_bams: list[Path],
     tmp_path: Path,
 ) -> None:
-    """Smoke test all 5 console scripts: genetrack, cwpair, repmatch, gff2repmatch, egc-genetrack."""
+    """Smoke test all 4 console scripts: genetrack, cwpair, repmatch, egc-genetrack."""
     # 1. genetrack CLI directly from BAM + --bedgraph + --export-idx
     gt_out = tmp_path / "se_peaks.gff"
     idx_export = tmp_path / "se_exported.scidx"
@@ -227,13 +226,14 @@ def test_all_five_cli_entry_points_and_pipeline(
     se_peaks = read_called_peaks(gt_out)
     # Single-coordinate contig chr3 (lo == hi == 1000) MUST be recovered!
     assert any(p.chrom == "chr3" and p.index == 1000 and p.value == 8 for p in se_peaks)
+    # Always-on bg= attribute is emitted in GFF col 9
+    assert "bg=" in gt_out.read_text(encoding="utf-8")
 
-    # 2. cwpair CLI on genetrack output
+    # 2. cwpair CLI on genetrack output (modern default: optimal + weighted mode + unbiased midpoint)
     cw_dir = tmp_path / "cw_cli"
     subprocess.run(
         [
             _cli_exe("cwpair"),
-            "-m", "mode",
             "-u", "50",
             "-d", "100",
             "-b", "1",
@@ -248,7 +248,7 @@ def test_all_five_cli_entry_points_and_pipeline(
     assert (cw_dir / "S_se_peaks.gff").exists()
     assert (cw_dir / "statistics.txt").exists()
 
-    # 3. repmatch CLI directly on explicit GFF files (no S_ prefix needed!)
+    # 3. repmatch CLI directly on explicit GFF files (modern default: deseq + order-independent)
     rm_dir = tmp_path / "rm_cli"
     subprocess.run(
         [
@@ -271,19 +271,7 @@ def test_all_five_cli_entry_points_and_pipeline(
     assert (rm_dir / "detail.txt").exists()
     assert (rm_dir / "orphan.txt").exists()
 
-    # 4. gff2repmatch CLI
-    conv_out = tmp_path / "converted.gff"
-    subprocess.run(
-        [_cli_exe("gff2repmatch"), str(toy_genetrack_gff), "35", str(conv_out), "--recenter"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    lines = [ln for ln in conv_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(lines) == 7
-    assert "cw_distance=35" in lines[0]
-
-    # 5. egc-genetrack unified CLI (`bam2idx` and `pipeline` end-to-end from 3 BAMs)
+    # 4. egc-genetrack unified CLI (`bam2idx` and `pipeline` end-to-end from 3 BAMs)
     b2i_out = tmp_path / "suite_b2i.scidx"
     subprocess.run(
         [_cli_exe("egc-genetrack"), "bam2idx", str(toy_se_bam), str(b2i_out)],
@@ -374,13 +362,14 @@ def test_legacy_genetrack_v2_and_cwpair_v2_oracle_parity(tmp_path: Path) -> None
     legacy_gff = tmp_path / "genetrack_s5e20F1" / "clean_oracle_s5e20F1.gff"
     assert legacy_gff.exists()
 
-    # Run modern genetrack on the exact same .idx
+    # Run modern genetrack with legacy=True on the exact same .idx
     modern_gff, modern_peaks = call_peaks_file(
         clean_idx,
         output_path=tmp_path / "modern_oracle.gff",
         sigma=5.0,
         exclusion=20,
         min_reads=1.0,
+        legacy=True,
     )
     legacy_peaks = read_called_peaks(legacy_gff)
 
@@ -414,7 +403,7 @@ def test_legacy_genetrack_v2_and_cwpair_v2_oracle_parity(tmp_path: Path) -> None
     assert legacy_s.exists()
     legacy_pairs = read_replicate_peaks(legacy_s, replicate_id=1)
 
-    modern_cw = pair_peaks(modern_peaks, method="mode", up_distance=50, down_distance=100, binsize=1)
+    modern_cw = pair_peaks(modern_peaks, up_distance=50, down_distance=100, binsize=1, legacy=True)
     assert len(modern_cw.pairs) == len(legacy_pairs) == 2
     for mp, lp in zip(
         sorted(modern_cw.pairs, key=lambda p: p.midpoint),
@@ -746,15 +735,48 @@ def test_cli_repmatch_low_memory_temp_dir_clean(
     assert list(pipe_spool.iterdir()) == []
 
 
-def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
+def test_cli_modern_defaults_postfilter_and_legacy_all_entry_points(
     toy_se_bam: Path,
     toy_pe_bam: Path,
-    toy_genetrack_gff: Path,
     toy_replicate_bams: list[Path],
     tmp_path: Path,
 ) -> None:
-    """Exercise all new backward-compatible opt-in CLI flags across genetrack, bam2idx, cwpair, repmatch, gff2repmatch, and pipeline."""
-    # 1. genetrack CLI: --stats, --max-qvalue, --normalize-kernel, --strand-symmetric-ties, --control
+    """Exercise modern defaults, Stage-2 post-pairing filters (-P / --max-qvalue), --legacy, and clean --help across all 4 entry points."""
+    # 0. Verify removed internal micro-flags and gff2repmatch are absent from --help
+    gt_help = subprocess.run([_cli_exe("genetrack"), "--help"], check=True, capture_output=True, text=True).stdout
+    for removed in ("--strand-symmetric-ties", "--normalize-kernel", "--legacy-exclusion"):
+        assert removed not in gt_help
+    assert "--legacy" in gt_help
+
+    cw_help = subprocess.run([_cli_exe("cwpair"), "--help"], check=True, capture_output=True, text=True).stdout
+    for removed in ("--weighted-mode", "--unbiased-midpoint"):
+        assert removed not in cw_help
+    for present in ("--legacy", "--pair-filter", "--max-qvalue", "--stats"):
+        assert present in cw_help
+
+    rm_help = subprocess.run([_cli_exe("repmatch"), "--help"], check=True, capture_output=True, text=True).stdout
+    assert "--order-independent" not in rm_help
+    assert "--legacy" in rm_help
+
+    suite_help = subprocess.run([_cli_exe("egc-genetrack"), "--help"], check=True, capture_output=True, text=True).stdout
+    assert "gff2repmatch" not in suite_help
+
+    pipe_help = subprocess.run(
+        [_cli_exe("egc-genetrack"), "pipeline", "--help"], check=True, capture_output=True, text=True
+    ).stdout
+    for removed in (
+        "--strand-symmetric-ties",
+        "--normalize-kernel",
+        "--legacy-exclusion",
+        "--cwpair-weighted-mode",
+        "--cwpair-unbiased-midpoint",
+        "--repmatch-order-independent",
+    ):
+        assert removed not in pipe_help
+    for present in ("--legacy", "--cwpair-pair-filter", "--cwpair-max-qvalue", "--cwpair-stats"):
+        assert present in pipe_help
+
+    # 1. genetrack CLI: --stats, --max-qvalue, --control, and --legacy
     gt_stats_out = tmp_path / "se_stats.gff"
     subprocess.run(
         [
@@ -764,8 +786,6 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
             "-F", "1",
             "--stats",
             "--max-qvalue", "0.5",
-            "--normalize-kernel",
-            "--strand-symmetric-ties",
             "--control", str(toy_se_bam),
             "-o", str(gt_stats_out),
             str(toy_se_bam),
@@ -775,7 +795,7 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
         text=True,
     )
     assert gt_stats_out.exists()
-    # Also run without --control so peaks pass strict qvalue and check pvalue/qvalue attrs in GFF
+
     gt_self_stats = tmp_path / "se_self_stats.gff"
     subprocess.run(
         [
@@ -784,8 +804,6 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
             "-e", "20",
             "-F", "1",
             "--stats",
-            "--normalize-kernel",
-            "--strand-symmetric-ties",
             "-o", str(gt_self_stats),
             str(toy_se_bam),
         ],
@@ -795,8 +813,27 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
     )
     gt_text = gt_self_stats.read_text(encoding="utf-8")
     assert "index=" in gt_text
+    assert "bg=" in gt_text
     assert "pvalue=" in gt_text
     assert "qvalue=" in gt_text
+
+    gt_legacy_out = tmp_path / "se_legacy.gff"
+    subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "-s", "5",
+            "-e", "20",
+            "-F", "1",
+            "--legacy",
+            "-o", str(gt_legacy_out),
+            str(toy_se_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert gt_legacy_out.exists()
+    assert len(read_called_peaks(gt_legacy_out)) == len(read_called_peaks(gt_self_stats))
 
     # 2. genetrack & bam2idx CLI: --read-mode midpoint vs --midpoint-stranded on paired-end BAM
     idx_unstranded = tmp_path / "pe_mid_unstranded.scidx"
@@ -849,17 +886,17 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
     )
     assert gt_mid_stranded.exists()
 
-    # 3. cwpair CLI: -m optimal, --weighted-mode, --unbiased-midpoint, --strict-gff3
+    # 3. cwpair CLI: modern defaults + post-pairing -P / --stats / --max-qvalue + --strict-gff3 + --legacy
     cw_opt_dir = tmp_path / "cw_opt"
     subprocess.run(
         [
             _cli_exe("cwpair"),
-            "-m", "optimal",
             "-u", "50",
             "-d", "100",
             "-b", "1",
-            "--weighted-mode",
-            "--unbiased-midpoint",
+            "-P", "5",
+            "--stats",
+            "--max-qvalue", "0.5",
             "--strict-gff3",
             "--no-plots",
             "--output-dir", str(cw_opt_dir),
@@ -878,8 +915,24 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
     for ln in data_lines:
         cols = ln.split("\t")
         assert int(cols[3]) == int(cols[4]), f"Expected 1-bp strict GFF3 start==end, got {cols[3]}..{cols[4]}"
+        assert "pvalue=" in cols[8] and "qvalue=" in cols[8]
 
-    # 4. repmatch CLI: --normalization deseq, --order-independent, --max-span, --missing-as-zero, --estimate-fdr, --fdr-shift, --strict-gff3
+    cw_legacy_dir = tmp_path / "cw_legacy"
+    subprocess.run(
+        [
+            _cli_exe("cwpair"),
+            "--legacy",
+            "--no-plots",
+            "--output-dir", str(cw_legacy_dir),
+            str(gt_legacy_out),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (cw_legacy_dir / "S_se_legacy.gff").exists()
+
+    # 4. repmatch CLI: modern defaults (deseq + order-independent) + --max-span, --missing-as-zero, --estimate-fdr, --strict-gff3, and --legacy
     rm_inputs = [
         str(DATA_DIR / "toy_cwpair_rep1.gff"),
         str(DATA_DIR / "toy_cwpair_rep2.gff"),
@@ -892,8 +945,6 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
             "-m", "closest",
             "-d", "50",
             "-r", "2",
-            "--normalization", "deseq",
-            "--order-independent",
             "--max-span", "50",
             "--missing-as-zero",
             "--estimate-fdr",
@@ -919,29 +970,26 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
     assert "null_shifted_groups" in key_txt
     assert "empirical_fdr=" in rm_proc.stderr
 
-    # 5. gff2repmatch CLI: --recenter --strict-gff3
-    conv_strict = tmp_path / "conv_strict.gff"
+    rm_legacy_dir = tmp_path / "rm_legacy"
     subprocess.run(
         [
-            _cli_exe("gff2repmatch"),
-            str(toy_genetrack_gff),
-            "35",
-            str(conv_strict),
-            "--recenter",
-            "--strict-gff3",
+            _cli_exe("repmatch"),
+            "-m", "closest",
+            "-d", "50",
+            "-r", "2",
+            "--legacy",
+            "--no-plots",
+            "--output-dir", str(rm_legacy_dir),
+            *rm_inputs,
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    conv_lines = [ln for ln in conv_strict.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert conv_lines[0] == "##gff-version 3"
-    for ln in conv_lines[1:]:
-        cols = ln.split("\t")
-        assert int(cols[3]) == int(cols[4])
+    assert (rm_legacy_dir / "summary.gff").exists()
 
-    # 6. egc-genetrack pipeline with all new upgraded opt-in flags
-    pipe_opt = tmp_path / "pipe_upgraded"
+    # 5. egc-genetrack pipeline with modern defaults + Stage-2 post-pairing thresholding + --legacy
+    pipe_opt = tmp_path / "pipe_modern"
     pipe_proc = subprocess.run(
         [
             _cli_exe("egc-genetrack"),
@@ -950,14 +998,8 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
             "-s", "5",
             "-e", "20",
             "-F", "1",
-            "--stats",
-            "--normalize-kernel",
-            "--strand-symmetric-ties",
-            "--cwpair-method", "optimal",
-            "--cwpair-weighted-mode",
-            "--cwpair-unbiased-midpoint",
-            "--repmatch-normalization", "deseq",
-            "--repmatch-order-independent",
+            "-P", "5",
+            "--cwpair-max-qvalue", "0.5",
             "--repmatch-max-span", "50",
             "--repmatch-missing-as-zero",
             "--repmatch-estimate-fdr",
@@ -979,4 +1021,20 @@ def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
     for ln in p_sum[1:]:
         cols = ln.split("\t")
         assert int(cols[3]) == int(cols[4])
+
+    pipe_legacy = tmp_path / "pipe_legacy"
+    subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "-o", str(pipe_legacy),
+            "--legacy",
+            "--no-plots",
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (pipe_legacy / "repmatch" / "summary.gff").exists()
 

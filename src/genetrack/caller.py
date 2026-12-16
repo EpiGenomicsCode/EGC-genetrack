@@ -704,6 +704,7 @@ if _HAS_NUMBA:
         f_val: NDArray[np.float64],
         f_sd: NDArray[np.float64],
         f_h: NDArray[np.float64],
+        f_bg: NDArray[np.float64],
         fi: int,
         fwd_neg_w: int,
         fwd_pos_w: int,
@@ -711,6 +712,7 @@ if _HAS_NUMBA:
         r_val: NDArray[np.float64],
         r_sd: NDArray[np.float64],
         r_h: NDArray[np.float64],
+        r_bg: NDArray[np.float64],
         ri: int,
         rev_neg_w: int,
         rev_pos_w: int,
@@ -721,6 +723,7 @@ if _HAS_NUMBA:
         out_val: NDArray[np.float64],
         out_sd: NDArray[np.float64],
         out_h: NDArray[np.float64],
+        out_bg: NDArray[np.float64],
         max_rows: int,
     ) -> tuple[int, int, int]:
         """Merge sorted (+) and (-) chunks up to `max_rows` or until either chunk exhausts."""
@@ -748,6 +751,7 @@ if _HAS_NUMBA:
                 out_val[n] = f_val[fi]
                 out_sd[n] = f_sd[fi]
                 out_h[n] = f_h[fi]
+                out_bg[n] = f_bg[fi]
                 fi += 1
             else:
                 out_strand[n] = 1
@@ -757,6 +761,7 @@ if _HAS_NUMBA:
                 out_val[n] = r_val[ri]
                 out_sd[n] = r_sd[ri]
                 out_h[n] = r_h[ri]
+                out_bg[n] = r_bg[ri]
                 ri += 1
             n += 1
         return fi, ri, n
@@ -767,6 +772,7 @@ def _merge_strand_peaks_chunk_python(
     f_val: NDArray[np.float64],
     f_sd: NDArray[np.float64],
     f_h: NDArray[np.float64],
+    f_bg: NDArray[np.float64],
     fi: int,
     fwd_neg_w: int,
     fwd_pos_w: int,
@@ -774,6 +780,7 @@ def _merge_strand_peaks_chunk_python(
     r_val: NDArray[np.float64],
     r_sd: NDArray[np.float64],
     r_h: NDArray[np.float64],
+    r_bg: NDArray[np.float64],
     ri: int,
     rev_neg_w: int,
     rev_pos_w: int,
@@ -784,6 +791,7 @@ def _merge_strand_peaks_chunk_python(
     out_val: NDArray[np.float64],
     out_sd: NDArray[np.float64],
     out_h: NDArray[np.float64],
+    out_bg: NDArray[np.float64],
     max_rows: int,
 ) -> tuple[int, int, int]:
     """Merge sorted (+) and (-) chunks up to `max_rows` or until either chunk exhausts."""
@@ -811,6 +819,7 @@ def _merge_strand_peaks_chunk_python(
             out_val[n] = f_val[fi]
             out_sd[n] = f_sd[fi]
             out_h[n] = f_h[fi]
+            out_bg[n] = f_bg[fi]
             fi += 1
         else:
             out_strand[n] = 1
@@ -820,6 +829,7 @@ def _merge_strand_peaks_chunk_python(
             out_val[n] = r_val[ri]
             out_sd[n] = r_sd[ri]
             out_h[n] = r_h[ri]
+            out_bg[n] = r_bg[ri]
             ri += 1
         n += 1
     return fi, ri, n
@@ -1406,42 +1416,45 @@ def _call_peaks_strand(
     ]
 
 
-def _compute_strand_local_rates(
+def _build_strand_bg_prefix(
+    bg_pos: NDArray[np.int64],
+    bg_cnt: NDArray[np.int64],
+    global_bg_rate: float = 0.0,
+) -> tuple[NDArray[np.int64], float]:
+    """Precompute cumulative count prefix sum and baseline rate for a strand."""
+    n_bg = bg_pos.size
+    if n_bg == 0:
+        return np.zeros(1, dtype=np.int64), float(global_bg_rate)
+    prefix = np.empty(n_bg + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(bg_cnt, out=prefix[1:])
+    bg_span = int(bg_pos[-1] - bg_pos[0] + 1)
+    chrom_rate = float(prefix[n_bg]) / float(max(bg_span, 10_000))
+    return prefix, max(chrom_rate, float(global_bg_rate))
+
+
+def _eval_strand_local_rates_with_prefix(
     indices: NDArray[np.int64],
     starts: NDArray[np.int64],
     ends: NDArray[np.int64],
     values: NDArray[np.float64],
     bg_pos: NDArray[np.int64],
-    bg_cnt: NDArray[np.int64],
+    prefix: NDArray[np.int64],
+    base_rate: float,
     *,
     use_control: bool,
-    global_bg_rate: float = 0.0,
 ) -> NDArray[np.float64]:
-    """Compute per-peak local expected background count ``mu`` (unscaled if control).
-
-    Uses ``np.searchsorted`` + prefix sums over sparse ``(bg_pos, bg_cnt)`` arrays
-    across chromosome, 1 kb, 5 kb, and 10 kb windows (plus ``[start, end]`` when
-    ``use_control=True``). Without control, subtracts the peak's own ``[start, end]``
-    count from flanking windows so sharp peaks do not inflate their local background.
-    """
+    """Evaluate per-peak local expected background count ``mu`` from a precomputed prefix sum."""
     m = indices.size
     if m == 0:
         return np.empty(0, dtype=np.float64)
 
     widths = np.maximum(1, ends - starts + 1).astype(np.float64)
-    n_bg = bg_pos.size
-    if n_bg == 0:
-        base_mu = np.maximum(global_bg_rate * widths, 0.0)
+    if bg_pos.size == 0:
+        base_mu = np.maximum(base_rate * widths, 0.0)
         return base_mu if use_control else np.maximum(1e-6, base_mu)
 
-    bg_span = int(bg_pos[-1] - bg_pos[0] + 1)
-    total_bg = float(bg_cnt.sum())
-    chrom_rate = total_bg / float(max(bg_span, 10_000))
-    mu = np.full(m, max(chrom_rate, global_bg_rate), dtype=np.float64) * widths
-
-    prefix = np.empty(n_bg + 1, dtype=np.int64)
-    prefix[0] = 0
-    np.cumsum(bg_cnt, out=prefix[1:])
+    mu = np.full(m, base_rate, dtype=np.float64) * widths
 
     if use_control:
         p_l = np.searchsorted(bg_pos, starts, side="left")
@@ -1468,6 +1481,41 @@ def _compute_strand_local_rates(
     if not use_control:
         np.maximum(mu, 1e-6, out=mu)
     return mu
+
+
+def _compute_strand_local_rates(
+    indices: NDArray[np.int64],
+    starts: NDArray[np.int64],
+    ends: NDArray[np.int64],
+    values: NDArray[np.float64],
+    bg_pos: NDArray[np.int64],
+    bg_cnt: NDArray[np.int64],
+    *,
+    use_control: bool,
+    global_bg_rate: float = 0.0,
+) -> NDArray[np.float64]:
+    """Compute per-peak local expected background count ``mu`` (unscaled if control).
+
+    Uses ``np.searchsorted`` + prefix sums over sparse ``(bg_pos, bg_cnt)`` arrays
+    across chromosome, 1 kb, 5 kb, and 10 kb windows (plus ``[start, end]`` when
+    ``use_control=True``). Without control, subtracts the peak's own ``[start, end]``
+    count from flanking windows so sharp peaks do not inflate their local background.
+    """
+    if indices.size == 0:
+        return np.empty(0, dtype=np.float64)
+    prefix, base_rate = _build_strand_bg_prefix(
+        bg_pos, bg_cnt, global_bg_rate=global_bg_rate
+    )
+    return _eval_strand_local_rates_with_prefix(
+        indices,
+        starts,
+        ends,
+        values,
+        bg_pos,
+        prefix,
+        base_rate,
+        use_control=use_control,
+    )
 
 
 def _poisson_neg_log10_pvalues(
@@ -1622,6 +1670,29 @@ def _load_control_reads(
     return ctrl_by_chrom, total_ctrl_reads, global_fwd_rate, global_rev_rate
 
 
+def _resolve_caller_options(
+    *,
+    sigma: float,
+    legacy: bool,
+    legacy_exclusion: bool | None,
+    normalize_kernel: bool | None,
+    strand_symmetric_ties: bool | None,
+) -> tuple[bool, bool, bool]:
+    """Resolve optional caller flags against ``legacy`` mode and ``sigma``."""
+    eff_legacy_exclusion = (
+        bool(legacy) if legacy_exclusion is None else bool(legacy_exclusion)
+    )
+    eff_strand_symmetric_ties = (
+        (not legacy) if strand_symmetric_ties is None else bool(strand_symmetric_ties)
+    )
+    eff_normalize_kernel = (
+        (False if legacy else (sigma < 1.0))
+        if normalize_kernel is None
+        else bool(normalize_kernel)
+    )
+    return eff_legacy_exclusion, eff_normalize_kernel, eff_strand_symmetric_ties
+
+
 def call_peaks_chromosome(
     chrom_reads: ChromosomeReads,
     *,
@@ -1630,9 +1701,10 @@ def call_peaks_chromosome(
     up_width: int = 0,
     down_width: int = 0,
     min_reads: float = 1.0,
-    legacy_exclusion: bool = False,
-    normalize_kernel: bool = False,
-    strand_symmetric_ties: bool = False,
+    legacy: bool = False,
+    legacy_exclusion: bool | None = None,
+    normalize_kernel: bool | None = None,
+    strand_symmetric_ties: bool | None = None,
     compute_stats: bool = False,
     control_reads: ChromosomeReads | None = None,
     max_qvalue: float | None = None,
@@ -1653,7 +1725,17 @@ def call_peaks_chromosome(
     if max_qvalue is not None and (max_qvalue <= 0.0 or max_qvalue > 1.0):
         raise ValueError(f"max_qvalue must be in (0, 1], got {max_qvalue}")
 
-    kernel, half_width = build_gaussian_kernel(sigma, normalize=normalize_kernel)
+    eff_legacy_exclusion, eff_normalize_kernel, eff_strand_symmetric_ties = (
+        _resolve_caller_options(
+            sigma=sigma,
+            legacy=legacy,
+            legacy_exclusion=legacy_exclusion,
+            normalize_kernel=normalize_kernel,
+            strand_symmetric_ties=strand_symmetric_ties,
+        )
+    )
+
+    kernel, half_width = build_gaussian_kernel(sigma, normalize=eff_normalize_kernel)
     excl_half = exclusion // 2
     fwd_pos_w = down_width if down_width > 0 else excl_half
     fwd_neg_w = up_width if up_width > 0 else excl_half
@@ -1663,55 +1745,6 @@ def call_peaks_chromosome(
     stats_enabled = bool(
         compute_stats or control_reads is not None or max_qvalue is not None
     )
-    if not stats_enabled:
-        peaks: list[CalledPeak] = []
-        if chrom_reads.fwd_pos.size > 0:
-            peaks.extend(
-                _call_peaks_strand(
-                    chrom_reads.chrom,
-                    "+",
-                    chrom_reads.fwd_pos,
-                    chrom_reads.fwd_cnt,
-                    kernel=kernel,
-                    half_width=half_width,
-                    exclusion=exclusion,
-                    pos_w=fwd_pos_w,
-                    neg_w=fwd_neg_w,
-                    min_reads=min_reads,
-                    legacy_exclusion=legacy_exclusion,
-                    chunk_size_bp=chunk_size_bp,
-                    reverse_tie_break=False,
-                    symmetric_conv=bool(strand_symmetric_ties),
-                    _use_numba=_use_numba,
-                    _wide_conv_bp=_wide_conv_bp,
-                    _wide_cand_flush=_wide_cand_flush,
-                )
-            )
-        if chrom_reads.rev_pos.size > 0:
-            peaks.extend(
-                _call_peaks_strand(
-                    chrom_reads.chrom,
-                    "-",
-                    chrom_reads.rev_pos,
-                    chrom_reads.rev_cnt,
-                    kernel=kernel,
-                    half_width=half_width,
-                    exclusion=exclusion,
-                    pos_w=rev_pos_w,
-                    neg_w=rev_neg_w,
-                    min_reads=min_reads,
-                    legacy_exclusion=legacy_exclusion,
-                    chunk_size_bp=chunk_size_bp,
-                    reverse_tie_break=bool(strand_symmetric_ties),
-                    symmetric_conv=bool(strand_symmetric_ties),
-                    _use_numba=_use_numba,
-                    _wide_conv_bp=_wide_conv_bp,
-                    _wide_cand_flush=_wide_cand_flush,
-                )
-            )
-
-        peaks.sort(key=lambda p: (p.start, p.end, p.strand))
-        return peaks
 
     empty_i = np.empty(0, dtype=np.int64)
     empty_f = np.empty(0, dtype=np.float64)
@@ -1725,10 +1758,10 @@ def call_peaks_chromosome(
             pos_w=fwd_pos_w,
             neg_w=fwd_neg_w,
             min_reads=min_reads,
-            legacy_exclusion=legacy_exclusion,
+            legacy_exclusion=eff_legacy_exclusion,
             chunk_size_bp=chunk_size_bp,
             reverse_tie_break=False,
-            symmetric_conv=bool(strand_symmetric_ties),
+            symmetric_conv=eff_strand_symmetric_ties,
             _use_numba=_use_numba,
             _wide_conv_bp=_wide_conv_bp,
             _wide_cand_flush=_wide_cand_flush,
@@ -1747,10 +1780,10 @@ def call_peaks_chromosome(
             pos_w=rev_pos_w,
             neg_w=rev_neg_w,
             min_reads=min_reads,
-            legacy_exclusion=legacy_exclusion,
+            legacy_exclusion=eff_legacy_exclusion,
             chunk_size_bp=chunk_size_bp,
-            reverse_tie_break=bool(strand_symmetric_ties),
-            symmetric_conv=bool(strand_symmetric_ties),
+            reverse_tie_break=eff_strand_symmetric_ties,
+            symmetric_conv=eff_strand_symmetric_ties,
             _use_numba=_use_numba,
             _wide_conv_bp=_wide_conv_bp,
             _wide_cand_flush=_wide_cand_flush,
@@ -1810,15 +1843,40 @@ def call_peaks_chromosome(
             use_control=False,
         )
 
-    f_pvals = _poisson_neg_log10_pvalues(f_val, f_mu)
-    r_pvals = _poisson_neg_log10_pvalues(r_val, r_mu)
-
-    strand_u8, indices, starts, ends, values, stddevs, heights, pvals = (
+    strand_u8, indices, starts, ends, values, stddevs, heights, local_bgs = (
         _merge_chrom_arrays_with_stat(
-            f_idx, f_st, f_en, f_val, f_sd, f_h, f_pvals,
-            r_idx, r_st, r_en, r_val, r_sd, r_h, r_pvals,
+            f_idx, f_st, f_en, f_val, f_sd, f_h, f_mu,
+            r_idx, r_st, r_en, r_val, r_sd, r_h, r_mu,
         )
     )
+
+    if not stats_enabled:
+        return [
+            CalledPeak(
+                chrom=chrom_reads.chrom,
+                strand="+" if sc == 0 else "-",
+                index=pc,
+                start=st,
+                end=en,
+                value=val,
+                stddev=sd,
+                height=h,
+                explicit_index=True,
+                local_bg=bg,
+            )
+            for sc, pc, st, en, val, sd, h, bg in zip(
+                strand_u8.tolist(),
+                indices.tolist(),
+                starts.tolist(),
+                ends.tolist(),
+                values.tolist(),
+                stddevs.tolist(),
+                heights.tolist(),
+                local_bgs.tolist(),
+            )
+        ]
+
+    pvals = _poisson_neg_log10_pvalues(values, local_bgs)
     qvals = _benjamini_hochberg_neg_log10(pvals)
     if max_qvalue is not None:
         min_neg_log10_q = -math.log10(max_qvalue) - 1e-12
@@ -1830,6 +1888,7 @@ def call_peaks_chromosome(
         values = values[keep]
         stddevs = stddevs[keep]
         heights = heights[keep]
+        local_bgs = local_bgs[keep]
         pvals = pvals[keep]
         qvals = qvals[keep]
 
@@ -1846,8 +1905,9 @@ def call_peaks_chromosome(
             explicit_index=True,
             neg_log10_pvalue=pv,
             neg_log10_qvalue=qv,
+            local_bg=bg,
         )
-        for sc, pc, st, en, val, sd, h, pv, qv in zip(
+        for sc, pc, st, en, val, sd, h, pv, qv, bg in zip(
             strand_u8.tolist(),
             indices.tolist(),
             starts.tolist(),
@@ -1857,6 +1917,7 @@ def call_peaks_chromosome(
             heights.tolist(),
             pvals.tolist(),
             qvals.tolist(),
+            local_bgs.tolist(),
         )
     ]
 
@@ -1924,6 +1985,8 @@ def _stream_merged_chrom_peak_iters(
     ],
     fwd_neg_w: int,
     fwd_pos_w: int,
+    fwd_pos: NDArray[np.int64],
+    fwd_cnt: NDArray[np.int64],
     rev_iter: Iterator[
         tuple[
             NDArray[np.int64],
@@ -1934,13 +1997,65 @@ def _stream_merged_chrom_peak_iters(
     ],
     rev_neg_w: int,
     rev_pos_w: int,
+    rev_pos: NDArray[np.int64],
+    rev_cnt: NDArray[np.int64],
     chunk_rows: int = 50_000,
 ) -> int:
     """Stream-merge lazy sorted (+) and (-) peak iterators sorted by `(start, end, strand)`."""
-    f_chunk = next(fwd_iter, None)
-    r_chunk = next(rev_iter, None)
-    if f_chunk is None and r_chunk is None:
+    f_raw = next(fwd_iter, None)
+    r_raw = next(rev_iter, None)
+    if f_raw is None and r_raw is None:
         return 0
+
+    fwd_prefix: NDArray[np.int64] | None = None
+    fwd_base_rate = 0.0
+    if f_raw is not None:
+        fwd_prefix, fwd_base_rate = _build_strand_bg_prefix(fwd_pos, fwd_cnt)
+
+    rev_prefix: NDArray[np.int64] | None = None
+    rev_base_rate = 0.0
+    if r_raw is not None:
+        rev_prefix, rev_base_rate = _build_strand_bg_prefix(rev_pos, rev_cnt)
+
+    def _attach_bg(
+        chunk: tuple[
+            NDArray[np.int64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+        ]
+        | None,
+        neg_w: int,
+        pos_w: int,
+        bg_pos: NDArray[np.int64],
+        prefix: NDArray[np.int64] | None,
+        base_rate: float,
+    ) -> tuple[
+        NDArray[np.int64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+        NDArray[np.float64],
+    ] | None:
+        if chunk is None:
+            return None
+        c_idx, c_val, c_sd, c_h = chunk
+        c_st = np.maximum(1, c_idx - neg_w)
+        c_en = c_idx + pos_w
+        c_bg = _eval_strand_local_rates_with_prefix(
+            c_idx,
+            c_st,
+            c_en,
+            c_val,
+            bg_pos,
+            prefix if prefix is not None else np.zeros(1, dtype=np.int64),
+            base_rate,
+            use_control=False,
+        )
+        return c_idx, c_val, c_sd, c_h, c_bg
+
+    f_chunk = _attach_bg(f_raw, fwd_neg_w, fwd_pos_w, fwd_pos, fwd_prefix, fwd_base_rate)
+    r_chunk = _attach_bg(r_raw, rev_neg_w, rev_pos_w, rev_pos, rev_prefix, rev_base_rate)
 
     written = 0
 
@@ -1950,6 +2065,7 @@ def _stream_merged_chrom_peak_iters(
         val_arr: NDArray[np.float64],
         sd_arr: NDArray[np.float64],
         h_arr: NDArray[np.float64],
+        bg_arr: NDArray[np.float64],
         start_offset: int,
         neg_w: int,
         pos_w: int,
@@ -1970,6 +2086,7 @@ def _stream_merged_chrom_peak_iters(
                 val_arr[i:j],
                 sd_arr[i:j],
                 h_arr[i:j],
+                local_bgs=bg_arr[i:j],
             )
         return loc_written
 
@@ -1981,6 +2098,7 @@ def _stream_merged_chrom_peak_iters(
         out_val = np.empty(chunk_rows, dtype=np.float64)
         out_sd = np.empty(chunk_rows, dtype=np.float64)
         out_h = np.empty(chunk_rows, dtype=np.float64)
+        out_bg = np.empty(chunk_rows, dtype=np.float64)
         merge_fn = (
             _merge_strand_peaks_chunk_numba
             if _HAS_NUMBA
@@ -1990,13 +2108,14 @@ def _stream_merged_chrom_peak_iters(
         fi = 0
         ri = 0
         while f_chunk is not None and r_chunk is not None:
-            f_idx, f_val, f_sd, f_h = f_chunk
-            r_idx, r_val, r_sd, r_h = r_chunk
+            f_idx, f_val, f_sd, f_h, f_bg = f_chunk
+            r_idx, r_val, r_sd, r_h, r_bg = r_chunk
             fi, ri, n = merge_fn(
                 f_idx,
                 f_val,
                 f_sd,
                 f_h,
+                f_bg,
                 fi,
                 fwd_neg_w,
                 fwd_pos_w,
@@ -2004,6 +2123,7 @@ def _stream_merged_chrom_peak_iters(
                 r_val,
                 r_sd,
                 r_h,
+                r_bg,
                 ri,
                 rev_neg_w,
                 rev_pos_w,
@@ -2014,6 +2134,7 @@ def _stream_merged_chrom_peak_iters(
                 out_val,
                 out_sd,
                 out_h,
+                out_bg,
                 chunk_rows,
             )
             if n > 0:
@@ -2026,32 +2147,61 @@ def _stream_merged_chrom_peak_iters(
                     out_val[:n],
                     out_sd[:n],
                     out_h[:n],
+                    local_bgs=out_bg[:n],
                 )
             if fi >= f_idx.size:
-                f_chunk = next(fwd_iter, None)
+                f_chunk = _attach_bg(
+                    next(fwd_iter, None),
+                    fwd_neg_w,
+                    fwd_pos_w,
+                    fwd_pos,
+                    fwd_prefix,
+                    fwd_base_rate,
+                )
                 fi = 0
             if ri >= r_idx.size:
-                r_chunk = next(rev_iter, None)
+                r_chunk = _attach_bg(
+                    next(rev_iter, None),
+                    rev_neg_w,
+                    rev_pos_w,
+                    rev_pos,
+                    rev_prefix,
+                    rev_base_rate,
+                )
                 ri = 0
     else:
         fi = 0
         ri = 0
 
     while f_chunk is not None:
-        f_idx, f_val, f_sd, f_h = f_chunk
+        f_idx, f_val, f_sd, f_h, f_bg = f_chunk
         written += _write_single_strand_chunk(
-            "+", f_idx, f_val, f_sd, f_h, fi, fwd_neg_w, fwd_pos_w
+            "+", f_idx, f_val, f_sd, f_h, f_bg, fi, fwd_neg_w, fwd_pos_w
         )
         fi = 0
-        f_chunk = next(fwd_iter, None)
+        f_chunk = _attach_bg(
+            next(fwd_iter, None),
+            fwd_neg_w,
+            fwd_pos_w,
+            fwd_pos,
+            fwd_prefix,
+            fwd_base_rate,
+        )
 
     while r_chunk is not None:
-        r_idx, r_val, r_sd, r_h = r_chunk
+        r_idx, r_val, r_sd, r_h, r_bg = r_chunk
         written += _write_single_strand_chunk(
-            "-", r_idx, r_val, r_sd, r_h, ri, rev_neg_w, rev_pos_w
+            "-", r_idx, r_val, r_sd, r_h, r_bg, ri, rev_neg_w, rev_pos_w
         )
         ri = 0
-        r_chunk = next(rev_iter, None)
+        r_chunk = _attach_bg(
+            next(rev_iter, None),
+            rev_neg_w,
+            rev_pos_w,
+            rev_pos,
+            rev_prefix,
+            rev_base_rate,
+        )
 
     return written
 
@@ -2068,10 +2218,11 @@ def stream_peaks_file(
     fmt: str = "gff",
     write_bedgraph: bool = False,
     export_idx: str | Path | None = None,
-    legacy_exclusion: bool = False,
+    legacy: bool = False,
+    legacy_exclusion: bool | None = None,
     midpoint_stranded: bool = False,
-    normalize_kernel: bool = False,
-    strand_symmetric_ties: bool = False,
+    normalize_kernel: bool | None = None,
+    strand_symmetric_ties: bool | None = None,
     compute_stats: bool = False,
     control_path: str | Path | None = None,
     max_qvalue: float | None = None,
@@ -2099,6 +2250,16 @@ def stream_peaks_file(
     if max_qvalue is not None and (max_qvalue <= 0.0 or max_qvalue > 1.0):
         raise ValueError(f"max_qvalue must be in (0, 1], got {max_qvalue}")
 
+    eff_legacy_exclusion, eff_normalize_kernel, eff_strand_symmetric_ties = (
+        _resolve_caller_options(
+            sigma=sigma,
+            legacy=legacy,
+            legacy_exclusion=legacy_exclusion,
+            normalize_kernel=normalize_kernel,
+            strand_symmetric_ties=strand_symmetric_ties,
+        )
+    )
+
     in_path = Path(input_path)
     if output_path is None:
         out_path = _derive_default_output_path(
@@ -2113,7 +2274,7 @@ def stream_peaks_file(
     else:
         out_path = Path(output_path)
 
-    kernel, half_width = build_gaussian_kernel(sigma, normalize=normalize_kernel)
+    kernel, half_width = build_gaussian_kernel(sigma, normalize=eff_normalize_kernel)
     excl_half = exclusion // 2
     fwd_pos_w = down_width if down_width > 0 else excl_half
     fwd_neg_w = up_width if up_width > 0 else excl_half
@@ -2193,10 +2354,10 @@ def stream_peaks_file(
                         pos_w=fwd_pos_w,
                         neg_w=fwd_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
                         reverse_tie_break=False,
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=plus_cb,
                     )
                     rev_iter = _iter_peaks_strand_chunks(
@@ -2208,10 +2369,10 @@ def stream_peaks_file(
                         pos_w=rev_pos_w,
                         neg_w=rev_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
-                        reverse_tie_break=bool(strand_symmetric_ties),
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        reverse_tie_break=eff_strand_symmetric_ties,
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=minus_cb,
                     )
 
@@ -2221,9 +2382,13 @@ def stream_peaks_file(
                         fwd_iter,
                         fwd_neg_w,
                         fwd_pos_w,
+                        cr.fwd_pos,
+                        cr.fwd_cnt,
                         rev_iter,
                         rev_neg_w,
                         rev_pos_w,
+                        cr.rev_pos,
+                        cr.rev_cnt,
                     )
                     # Free chromosome read arrays immediately before reading next chromosome
                     cr.fwd_pos = empty_i64
@@ -2302,10 +2467,10 @@ def stream_peaks_file(
                         pos_w=fwd_pos_w,
                         neg_w=fwd_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
                         reverse_tie_break=False,
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=plus_cb,
                     )
                 else:
@@ -2322,10 +2487,10 @@ def stream_peaks_file(
                         pos_w=rev_pos_w,
                         neg_w=rev_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
-                        reverse_tie_break=bool(strand_symmetric_ties),
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        reverse_tie_break=eff_strand_symmetric_ties,
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=minus_cb,
                     )
                 else:
@@ -2339,7 +2504,7 @@ def stream_peaks_file(
                         bg_fc = c_cr.fwd_cnt if c_cr is not None else empty_i64
                         bg_rp = c_cr.rev_pos if c_cr is not None else empty_i64
                         bg_rc = c_cr.rev_cnt if c_cr is not None else empty_i64
-                        f_stat = _compute_strand_local_rates(
+                        f_mu = _compute_strand_local_rates(
                             f_idx,
                             f_st,
                             f_en,
@@ -2349,7 +2514,7 @@ def stream_peaks_file(
                             use_control=True,
                             global_bg_rate=global_fwd_rate,
                         )
-                        r_stat = _compute_strand_local_rates(
+                        r_mu = _compute_strand_local_rates(
                             r_idx,
                             r_st,
                             r_en,
@@ -2378,17 +2543,15 @@ def stream_peaks_file(
                             cr.rev_cnt,
                             use_control=False,
                         )
-                        f_stat = _poisson_neg_log10_pvalues(f_val, f_mu)
-                        r_stat = _poisson_neg_log10_pvalues(r_val, r_mu)
 
-                    m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_stat = (
+                    m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_mu = (
                         _merge_chrom_arrays_with_stat(
-                            f_idx, f_st, f_en, f_val, f_sd, f_h, f_stat,
-                            r_idx, r_st, r_en, r_val, r_sd, r_h, r_stat,
+                            f_idx, f_st, f_en, f_val, f_sd, f_h, f_mu,
+                            r_idx, r_st, r_en, r_val, r_sd, r_h, r_mu,
                         )
                     )
                     buffered.append(
-                        (chrom, m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_stat)
+                        (chrom, m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_mu)
                     )
 
                 cr.fwd_pos = empty_i64
@@ -2398,14 +2561,21 @@ def stream_peaks_file(
 
             with PeakStreamWriter(out_path, fmt=fmt) as peak_writer:
                 if buffered:
-                    if use_ctrl:
-                        scale = total_treat_reads / max(1.0, total_ctrl_reads)
-                        pval_chunks = [
-                            _poisson_neg_log10_pvalues(b_val, b_stat * scale)
-                            for _c, _s, _i, _st, _en, b_val, _sd, _h, b_stat in buffered
-                        ]
-                    else:
-                        pval_chunks = [b[8] for b in buffered]
+                    scale = (
+                        total_treat_reads / max(1.0, total_ctrl_reads)
+                        if use_ctrl
+                        else 1.0
+                    )
+                    bg_chunks = [
+                        (b_mu * scale) if use_ctrl else b_mu
+                        for _c, _s, _i, _st, _en, _val, _sd, _h, b_mu in buffered
+                    ]
+                    pval_chunks = [
+                        _poisson_neg_log10_pvalues(b_val, c_bg)
+                        for (_c, _s, _i, _st, _en, b_val, _sd, _h, _b_mu), c_bg in zip(
+                            buffered, bg_chunks
+                        )
+                    ]
                     all_pvals = np.concatenate(pval_chunks)
                     all_qvals = _benjamini_hochberg_neg_log10(all_pvals)
                     min_neg_log10_q = (
@@ -2423,8 +2593,8 @@ def stream_peaks_file(
                         b_val,
                         b_sd,
                         b_h,
-                        _b_stat,
-                    ) in buffered:
+                        _b_mu,
+                    ), c_bg in zip(buffered, bg_chunks):
                         n_c = b_idx.size
                         c_pvals = all_pvals[offset : offset + n_c]
                         c_qvals = all_qvals[offset : offset + n_c]
@@ -2444,6 +2614,7 @@ def stream_peaks_file(
                                 b_h[keep],
                                 neg_log10_pvalues=c_pvals[keep],
                                 neg_log10_qvalues=c_qvals[keep],
+                                local_bgs=c_bg[keep],
                             )
                         else:
                             peak_writer.write_arrays(
@@ -2457,6 +2628,7 @@ def stream_peaks_file(
                                 b_h,
                                 neg_log10_pvalues=c_pvals,
                                 neg_log10_qvalues=c_qvals,
+                                local_bgs=c_bg,
                             )
                 total_written = peak_writer.total_written
     finally:
@@ -2482,10 +2654,11 @@ def call_peaks_file(
     fmt: str = "gff",
     write_bedgraph: bool = False,
     export_idx: str | Path | None = None,
-    legacy_exclusion: bool = False,
+    legacy: bool = False,
+    legacy_exclusion: bool | None = None,
     midpoint_stranded: bool = False,
-    normalize_kernel: bool = False,
-    strand_symmetric_ties: bool = False,
+    normalize_kernel: bool | None = None,
+    strand_symmetric_ties: bool | None = None,
     compute_stats: bool = False,
     control_path: str | Path | None = None,
     max_qvalue: float | None = None,
@@ -2511,6 +2684,7 @@ def call_peaks_file(
             fmt=fmt,
             write_bedgraph=write_bedgraph,
             export_idx=export_idx,
+            legacy=legacy,
             legacy_exclusion=legacy_exclusion,
             midpoint_stranded=midpoint_stranded,
             normalize_kernel=normalize_kernel,
@@ -2532,6 +2706,16 @@ def call_peaks_file(
     if max_qvalue is not None and (max_qvalue <= 0.0 or max_qvalue > 1.0):
         raise ValueError(f"max_qvalue must be in (0, 1], got {max_qvalue}")
 
+    eff_legacy_exclusion, eff_normalize_kernel, eff_strand_symmetric_ties = (
+        _resolve_caller_options(
+            sigma=sigma,
+            legacy=legacy,
+            legacy_exclusion=legacy_exclusion,
+            normalize_kernel=normalize_kernel,
+            strand_symmetric_ties=strand_symmetric_ties,
+        )
+    )
+
     in_path = Path(input_path)
     if output_path is None:
         out_path = _derive_default_output_path(
@@ -2546,7 +2730,7 @@ def call_peaks_file(
     else:
         out_path = Path(output_path)
 
-    kernel, half_width = build_gaussian_kernel(sigma, normalize=normalize_kernel)
+    kernel, half_width = build_gaussian_kernel(sigma, normalize=eff_normalize_kernel)
     excl_half = exclusion // 2
     fwd_pos_w = down_width if down_width > 0 else excl_half
     fwd_neg_w = up_width if up_width > 0 else excl_half
@@ -2556,6 +2740,8 @@ def call_peaks_file(
     if chunk_size_bp <= 0:
         raise ValueError(f"chunk_size_bp must be > 0, got {chunk_size_bp}")
 
+    empty_i64 = np.empty(0, dtype=np.int64)
+    empty_f64 = np.empty(0, dtype=np.float64)
     stats_enabled = bool(
         compute_stats or control_path is not None or max_qvalue is not None
     )
@@ -2596,73 +2782,119 @@ def call_peaks_file(
                     if scidx_writer is not None:
                         scidx_writer.write_chromosome(cr)
 
-                    chrom_peaks: list[CalledPeak] = []
+                    chrom = cr.chrom
                     if cr.fwd_pos.size > 0:
                         plus_cb = (
                             (
-                                lambda sc, arr, _c=cr.chrom, _fh=bg_plus_fh: _write_bedgraph_segment(
+                                lambda sc, arr, _c=chrom, _fh=bg_plus_fh: _write_bedgraph_segment(
                                     _fh, _c, sc, arr
                                 )
                             )
                             if bg_plus_fh is not None
                             else None
                         )
-                        chrom_peaks.extend(
-                            _call_peaks_strand(
-                                cr.chrom,
-                                "+",
-                                cr.fwd_pos,
-                                cr.fwd_cnt,
-                                kernel=kernel,
-                                half_width=half_width,
-                                exclusion=exclusion,
-                                pos_w=fwd_pos_w,
-                                neg_w=fwd_neg_w,
-                                min_reads=min_reads,
-                                legacy_exclusion=legacy_exclusion,
-                                chunk_size_bp=chunk_size_bp,
-                                reverse_tie_break=False,
-                                symmetric_conv=bool(strand_symmetric_ties),
-                                bedgraph_cb=plus_cb,
-                            )
+                        f_idx, f_st, f_en, f_val, f_sd, f_h = _call_peaks_strand_arrays(
+                            cr.fwd_pos,
+                            cr.fwd_cnt,
+                            kernel=kernel,
+                            half_width=half_width,
+                            exclusion=exclusion,
+                            pos_w=fwd_pos_w,
+                            neg_w=fwd_neg_w,
+                            min_reads=min_reads,
+                            legacy_exclusion=eff_legacy_exclusion,
+                            chunk_size_bp=chunk_size_bp,
+                            reverse_tie_break=False,
+                            symmetric_conv=eff_strand_symmetric_ties,
+                            bedgraph_cb=plus_cb,
                         )
+                    else:
+                        f_idx = f_st = f_en = empty_i64
+                        f_val = f_sd = f_h = empty_f64
 
                     if cr.rev_pos.size > 0:
                         minus_cb = (
                             (
-                                lambda sc, arr, _c=cr.chrom, _fh=bg_minus_fh: _write_bedgraph_segment(
+                                lambda sc, arr, _c=chrom, _fh=bg_minus_fh: _write_bedgraph_segment(
                                     _fh, _c, sc, arr
                                 )
                             )
                             if bg_minus_fh is not None
                             else None
                         )
-                        chrom_peaks.extend(
-                            _call_peaks_strand(
-                                cr.chrom,
-                                "-",
-                                cr.rev_pos,
-                                cr.rev_cnt,
-                                kernel=kernel,
-                                half_width=half_width,
-                                exclusion=exclusion,
-                                pos_w=rev_pos_w,
-                                neg_w=rev_neg_w,
-                                min_reads=min_reads,
-                                legacy_exclusion=legacy_exclusion,
-                                chunk_size_bp=chunk_size_bp,
-                                reverse_tie_break=bool(strand_symmetric_ties),
-                                symmetric_conv=bool(strand_symmetric_ties),
-                                bedgraph_cb=minus_cb,
-                            )
+                        r_idx, r_st, r_en, r_val, r_sd, r_h = _call_peaks_strand_arrays(
+                            cr.rev_pos,
+                            cr.rev_cnt,
+                            kernel=kernel,
+                            half_width=half_width,
+                            exclusion=exclusion,
+                            pos_w=rev_pos_w,
+                            neg_w=rev_neg_w,
+                            min_reads=min_reads,
+                            legacy_exclusion=eff_legacy_exclusion,
+                            chunk_size_bp=chunk_size_bp,
+                            reverse_tie_break=eff_strand_symmetric_ties,
+                            symmetric_conv=eff_strand_symmetric_ties,
+                            bedgraph_cb=minus_cb,
                         )
+                    else:
+                        r_idx = r_st = r_en = empty_i64
+                        r_val = r_sd = r_h = empty_f64
 
-                    chrom_peaks.sort(key=lambda p: (p.start, p.end, p.strand))
+                    if f_idx.size == 0 and r_idx.size == 0:
+                        continue
+
+                    f_mu = _compute_strand_local_rates(
+                        f_idx,
+                        f_st,
+                        f_en,
+                        f_val,
+                        cr.fwd_pos,
+                        cr.fwd_cnt,
+                        use_control=False,
+                    )
+                    r_mu = _compute_strand_local_rates(
+                        r_idx,
+                        r_st,
+                        r_en,
+                        r_val,
+                        cr.rev_pos,
+                        cr.rev_cnt,
+                        use_control=False,
+                    )
+                    m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_bg = (
+                        _merge_chrom_arrays_with_stat(
+                            f_idx, f_st, f_en, f_val, f_sd, f_h, f_mu,
+                            r_idx, r_st, r_en, r_val, r_sd, r_h, r_mu,
+                        )
+                    )
+                    chrom_peaks = [
+                        CalledPeak(
+                            chrom=chrom,
+                            strand="+" if sc == 0 else "-",
+                            index=pc,
+                            start=st,
+                            end=en,
+                            value=val,
+                            stddev=sd,
+                            height=h,
+                            explicit_index=True,
+                            local_bg=bg,
+                        )
+                        for sc, pc, st, en, val, sd, h, bg in zip(
+                            m_str.tolist(),
+                            m_idx.tolist(),
+                            m_st.tolist(),
+                            m_en.tolist(),
+                            m_val.tolist(),
+                            m_sd.tolist(),
+                            m_h.tolist(),
+                            m_bg.tolist(),
+                        )
+                    ]
                     peak_writer.write_peaks(chrom_peaks)
                     all_peaks.extend(chrom_peaks)
         else:
-            empty_i64 = np.empty(0, dtype=np.int64)
-            empty_f64 = np.empty(0, dtype=np.float64)
             ctrl_by_chrom: dict[str, ChromosomeReads] = {}
             total_ctrl_reads = 0.0
             global_fwd_rate = 0.0
@@ -2732,10 +2964,10 @@ def call_peaks_file(
                         pos_w=fwd_pos_w,
                         neg_w=fwd_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
                         reverse_tie_break=False,
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=plus_cb,
                     )
                 else:
@@ -2752,10 +2984,10 @@ def call_peaks_file(
                         pos_w=rev_pos_w,
                         neg_w=rev_neg_w,
                         min_reads=min_reads,
-                        legacy_exclusion=legacy_exclusion,
+                        legacy_exclusion=eff_legacy_exclusion,
                         chunk_size_bp=chunk_size_bp,
-                        reverse_tie_break=bool(strand_symmetric_ties),
-                        symmetric_conv=bool(strand_symmetric_ties),
+                        reverse_tie_break=eff_strand_symmetric_ties,
+                        symmetric_conv=eff_strand_symmetric_ties,
                         bedgraph_cb=minus_cb,
                     )
                 else:
@@ -2769,7 +3001,7 @@ def call_peaks_file(
                         bg_fc = c_cr.fwd_cnt if c_cr is not None else empty_i64
                         bg_rp = c_cr.rev_pos if c_cr is not None else empty_i64
                         bg_rc = c_cr.rev_cnt if c_cr is not None else empty_i64
-                        f_stat = _compute_strand_local_rates(
+                        f_mu = _compute_strand_local_rates(
                             f_idx,
                             f_st,
                             f_en,
@@ -2779,7 +3011,7 @@ def call_peaks_file(
                             use_control=True,
                             global_bg_rate=global_fwd_rate,
                         )
-                        r_stat = _compute_strand_local_rates(
+                        r_mu = _compute_strand_local_rates(
                             r_idx,
                             r_st,
                             r_en,
@@ -2808,29 +3040,34 @@ def call_peaks_file(
                             cr.rev_cnt,
                             use_control=False,
                         )
-                        f_stat = _poisson_neg_log10_pvalues(f_val, f_mu)
-                        r_stat = _poisson_neg_log10_pvalues(r_val, r_mu)
 
-                    m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_stat = (
+                    m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_mu = (
                         _merge_chrom_arrays_with_stat(
-                            f_idx, f_st, f_en, f_val, f_sd, f_h, f_stat,
-                            r_idx, r_st, r_en, r_val, r_sd, r_h, r_stat,
+                            f_idx, f_st, f_en, f_val, f_sd, f_h, f_mu,
+                            r_idx, r_st, r_en, r_val, r_sd, r_h, r_mu,
                         )
                     )
                     buffered_c.append(
-                        (chrom, m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_stat)
+                        (chrom, m_str, m_idx, m_st, m_en, m_val, m_sd, m_h, m_mu)
                     )
 
             with PeakStreamWriter(out_path, fmt=fmt) as peak_writer:
                 if buffered_c:
-                    if use_ctrl:
-                        scale = total_treat_reads / max(1.0, total_ctrl_reads)
-                        pval_chunks = [
-                            _poisson_neg_log10_pvalues(b_val, b_stat * scale)
-                            for _c, _s, _i, _st, _en, b_val, _sd, _h, b_stat in buffered_c
-                        ]
-                    else:
-                        pval_chunks = [b[8] for b in buffered_c]
+                    scale = (
+                        total_treat_reads / max(1.0, total_ctrl_reads)
+                        if use_ctrl
+                        else 1.0
+                    )
+                    bg_chunks = [
+                        (b_mu * scale) if use_ctrl else b_mu
+                        for _c, _s, _i, _st, _en, _val, _sd, _h, b_mu in buffered_c
+                    ]
+                    pval_chunks = [
+                        _poisson_neg_log10_pvalues(b_val, c_bg)
+                        for (_c, _s, _i, _st, _en, b_val, _sd, _h, _b_mu), c_bg in zip(
+                            buffered_c, bg_chunks
+                        )
+                    ]
                     all_pvals = np.concatenate(pval_chunks)
                     all_qvals = _benjamini_hochberg_neg_log10(all_pvals)
                     min_neg_log10_q = (
@@ -2848,8 +3085,8 @@ def call_peaks_file(
                         b_val,
                         b_sd,
                         b_h,
-                        _b_stat,
-                    ) in buffered_c:
+                        _b_mu,
+                    ), c_bg in zip(buffered_c, bg_chunks):
                         n_c = b_idx.size
                         c_pvals = all_pvals[offset : offset + n_c]
                         c_qvals = all_qvals[offset : offset + n_c]
@@ -2867,6 +3104,7 @@ def call_peaks_file(
                             b_h = b_h[keep]
                             c_pvals = c_pvals[keep]
                             c_qvals = c_qvals[keep]
+                            c_bg = c_bg[keep]
                         chrom_peaks = [
                             CalledPeak(
                                 chrom=b_chrom,
@@ -2880,8 +3118,9 @@ def call_peaks_file(
                                 explicit_index=True,
                                 neg_log10_pvalue=pv,
                                 neg_log10_qvalue=qv,
+                                local_bg=bg,
                             )
-                            for sc, pc, st, en, val, sd, h, pv, qv in zip(
+                            for sc, pc, st, en, val, sd, h, pv, qv, bg in zip(
                                 b_str.tolist(),
                                 b_idx.tolist(),
                                 b_st.tolist(),
@@ -2891,6 +3130,7 @@ def call_peaks_file(
                                 b_h.tolist(),
                                 c_pvals.tolist(),
                                 c_qvals.tolist(),
+                                c_bg.tolist(),
                             )
                         ]
                         peak_writer.write_peaks(chrom_peaks)

@@ -2528,8 +2528,11 @@ def _format_gff_attrs(
     ix: int,
     pv: float = -1.0,
     qv: float = -1.0,
+    bg: float = -1.0,
 ) -> str:
     base = f"stddev={sd:.6f};height={h:.6f};index={ix}"
+    if bg >= 0.0:
+        base = f"{base};bg={bg:.6f}"
     if pv >= 0.0:
         if qv >= 0.0:
             return f"{base};pvalue={pv:.4f};qvalue={qv:.4f}"
@@ -2635,6 +2638,7 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                 index = parsed_index if has_explicit else (start1 + end1) // 2
                 pval = _parse_nonneg_float(attrs["pvalue"]) if "pvalue" in attrs else -1.0
                 qval = _parse_nonneg_float(attrs["qvalue"]) if "qvalue" in attrs else -1.0
+                local_bg = _parse_nonneg_float(attrs["bg"]) if "bg" in attrs else -1.0
                 peaks.append(
                     CalledPeak(
                         chrom=parts[0],
@@ -2648,6 +2652,7 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                         explicit_index=has_explicit,
                         neg_log10_pvalue=pval,
                         neg_log10_qvalue=qval,
+                        local_bg=local_bg,
                     )
                 )
             else:
@@ -2731,7 +2736,7 @@ class PeakStreamWriter:
                 fh.writelines(
                     f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{_format_score(p.value)}"
                     f"\t{p.strand}\t.\t"
-                    f"{_format_gff_attrs(p.stddev, p.height, p.index, p.neg_log10_pvalue, p.neg_log10_qvalue)}\n"
+                    f"{_format_gff_attrs(p.stddev, p.height, p.index, p.neg_log10_pvalue, p.neg_log10_qvalue, p.local_bg)}\n"
                     for p in peaks[i : i + step]
                 )
         elif fmt == "txt":
@@ -2777,6 +2782,7 @@ class PeakStreamWriter:
         *,
         neg_log10_pvalues: NDArray[np.float64] | None = None,
         neg_log10_qvalues: NDArray[np.float64] | None = None,
+        local_bgs: NDArray[np.float64] | None = None,
     ) -> int:
         if self._fh is None:
             raise RuntimeError("PeakStreamWriter must be used as an open context manager")
@@ -2804,6 +2810,7 @@ class PeakStreamWriter:
         if fmt == "gff":
             has_pvals = neg_log10_pvalues is not None
             has_qvals = neg_log10_qvalues is not None
+            has_bgs = local_bgs is not None
             for i in range(0, n, step):
                 j = min(n, i + step)
                 idx_l = indices[i:j].tolist()
@@ -2813,24 +2820,47 @@ class PeakStreamWriter:
                 sd_l = stddevs[i:j].tolist()
                 h_l = heights[i:j].tolist()
                 if not has_pvals:
-                    if is_const_strand:
-                        s_const = strand_codes_or_str
-                        fh.writelines(
-                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                            f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
-                            for ix, st, en, val, sd, h in zip(
-                                idx_l, st_l, en_l, val_l, sd_l, h_l
+                    if not has_bgs:
+                        if is_const_strand:
+                            s_const = strand_codes_or_str
+                            fh.writelines(
+                                f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                                f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
+                                for ix, st, en, val, sd, h in zip(
+                                    idx_l, st_l, en_l, val_l, sd_l, h_l
+                                )
                             )
-                        )
+                        else:
+                            str_l = _strand_slice(i, j)
+                            fh.writelines(
+                                f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                                f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
+                                for ix, st, en, val, s, sd, h in zip(
+                                    idx_l, st_l, en_l, val_l, str_l, sd_l, h_l
+                                )
+                            )
                     else:
-                        str_l = _strand_slice(i, j)
-                        fh.writelines(
-                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                            f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
-                            for ix, st, en, val, s, sd, h in zip(
-                                idx_l, st_l, en_l, val_l, str_l, sd_l, h_l
+                        bg_l = local_bgs[i:j].tolist()  # type: ignore[index]
+                        if is_const_strand:
+                            s_const = strand_codes_or_str
+                            fh.writelines(
+                                f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                                f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}"
+                                f"{f';bg={bg:.6f}' if bg >= 0.0 else ''}\n"
+                                for ix, st, en, val, sd, h, bg in zip(
+                                    idx_l, st_l, en_l, val_l, sd_l, h_l, bg_l
+                                )
                             )
-                        )
+                        else:
+                            str_l = _strand_slice(i, j)
+                            fh.writelines(
+                                f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                                f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}"
+                                f"{f';bg={bg:.6f}' if bg >= 0.0 else ''}\n"
+                                for ix, st, en, val, s, sd, h, bg in zip(
+                                    idx_l, st_l, en_l, val_l, str_l, sd_l, h_l, bg_l
+                                )
+                            )
                 else:
                     pv_l = neg_log10_pvalues[i:j].tolist()  # type: ignore[index]
                     qv_l = (
@@ -2838,22 +2868,27 @@ class PeakStreamWriter:
                         if has_qvals
                         else [-1.0] * (j - i)
                     )
+                    bg_l = (
+                        local_bgs[i:j].tolist()  # type: ignore[index]
+                        if has_bgs
+                        else [-1.0] * (j - i)
+                    )
                     if is_const_strand:
                         s_const = strand_codes_or_str
                         fh.writelines(
                             f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                            f"\t{s_const}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv)}\n"
-                            for ix, st, en, val, sd, h, pv, qv in zip(
-                                idx_l, st_l, en_l, val_l, sd_l, h_l, pv_l, qv_l
+                            f"\t{s_const}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv, bg)}\n"
+                            for ix, st, en, val, sd, h, pv, qv, bg in zip(
+                                idx_l, st_l, en_l, val_l, sd_l, h_l, pv_l, qv_l, bg_l
                             )
                         )
                     else:
                         str_l = _strand_slice(i, j)
                         fh.writelines(
                             f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                            f"\t{s}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv)}\n"
-                            for ix, st, en, val, s, sd, h, pv, qv in zip(
-                                idx_l, st_l, en_l, val_l, str_l, sd_l, h_l, pv_l, qv_l
+                            f"\t{s}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv, bg)}\n"
+                            for ix, st, en, val, s, sd, h, pv, qv, bg in zip(
+                                idx_l, st_l, en_l, val_l, str_l, sd_l, h_l, pv_l, qv_l, bg_l
                             )
                         )
         elif fmt == "txt":

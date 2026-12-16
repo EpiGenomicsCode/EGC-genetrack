@@ -6,7 +6,7 @@ and all opt-in statistical/algorithmic upgrades on real yeast Reb1 paired-end Ch
 replicates (YEP 12141 and 12467).
 
 Usage:
-    .venv/bin/python benchmarks/validate_reb1.py
+    egc-genetrack-env/bin/python benchmarks/validate_reb1.py
 """
 
 from __future__ import annotations
@@ -714,36 +714,29 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
         chr1_len = max(CHR1_LENGTH_SACCER3, max_chr1_coord)
         chr1_rc = reverse_complement_chrom_reads(chr1_reads, chr1_len)
 
-        # Legacy mode: default genetrack + cwpair -m mode
-        gt_chr1_leg = call_peaks_chromosome(chr1_reads, sigma=5.0, exclusion=20, min_reads=1.0)
-        gt_chr1_rc_leg = call_peaks_chromosome(chr1_rc, sigma=5.0, exclusion=20, min_reads=1.0)
-        cw_chr1_leg = pair_peaks(gt_chr1_leg, method="mode", up_distance=50, down_distance=100, binsize=1)
-        cw_chr1_rc_leg = pair_peaks(gt_chr1_rc_leg, method="mode", up_distance=50, down_distance=100, binsize=1)
+        # Legacy mode: legacy=True genetrack + legacy=True cwpair (mode, unweighted, floored)
+        gt_chr1_leg = call_peaks_chromosome(chr1_reads, sigma=5.0, exclusion=20, min_reads=1.0, legacy=True)
+        gt_chr1_rc_leg = call_peaks_chromosome(chr1_rc, sigma=5.0, exclusion=20, min_reads=1.0, legacy=True)
+        cw_chr1_leg = pair_peaks(gt_chr1_leg, up_distance=50, down_distance=100, binsize=1, legacy=True)
+        cw_chr1_rc_leg = pair_peaks(gt_chr1_rc_leg, up_distance=50, down_distance=100, binsize=1, legacy=True)
 
         leg_mids = sorted(p.midpoint for p in cw_chr1_leg.pairs)
         leg_rc_mapped = sorted(chr1_len + 1 - p.midpoint for p in cw_chr1_rc_leg.pairs)
         leg_exact_match_set = len(set(leg_mids) & set(leg_rc_mapped))
         leg_parity_pct = 100.0 * leg_exact_match_set / max(len(leg_mids), len(leg_rc_mapped), 1)
 
-        # Upgraded mode: --strand-symmetric-ties + cwpair -m optimal --unbiased-midpoint
-        # Note: for odd L+1 (chr1_len=230218 -> L+1=230219 is odd), (w+c)/2 maps to (2*(L+1)-(w+c))/2 = (L+1) - (w+c)/2.
-        # Half-integer midpoints map to half-integer midpoints: if (w+c) is odd, say 2k+1 -> round-half-to-even chooses even k or k+1;
-        # wait: if L+1 is odd (230219), then if (w+c)/2 = k + 0.5, L+1 - (k + 0.5) = (L - k) + 0.5.
-        # Notice k and L-k have SAME parity when L is even (230218 is EVEN!).
-        # When k is even, round_half_even(k + 0.5) = k, while round_half_even(L - k + 0.5) = L - k,
-        # whose sum is k + (L - k) = L (NOT L + 1)!
-        # Let's check exact difference on chr1 with L = 230218 (even) vs L_odd = 230219!
+        # Modern default mode (legacy=False): strand-symmetric ties + optimal + unbiased midpoint
         gt_chr1_upg = call_peaks_chromosome(
-            chr1_reads, sigma=5.0, exclusion=20, min_reads=1.0, strand_symmetric_ties=True
+            chr1_reads, sigma=5.0, exclusion=20, min_reads=1.0
         )
         gt_chr1_rc_upg = call_peaks_chromosome(
-            chr1_rc, sigma=5.0, exclusion=20, min_reads=1.0, strand_symmetric_ties=True
+            chr1_rc, sigma=5.0, exclusion=20, min_reads=1.0
         )
         cw_chr1_upg = pair_peaks(
-            gt_chr1_upg, method="optimal", up_distance=50, down_distance=100, binsize=1, unbiased_midpoint=True
+            gt_chr1_upg, up_distance=50, down_distance=100, binsize=1
         )
         cw_chr1_rc_upg = pair_peaks(
-            gt_chr1_rc_upg, method="optimal", up_distance=50, down_distance=100, binsize=1, unbiased_midpoint=True
+            gt_chr1_rc_upg, up_distance=50, down_distance=100, binsize=1
         )
         upg_pairs_exact = sorted((p.watson.index, p.crick.index, p.cw_distance, p.value) for p in cw_chr1_upg.pairs)
         upg_rc_pairs_mapped = sorted(
@@ -763,10 +756,10 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
         chr1_len_odd = chr1_len + 1
         chr1_rc_odd = reverse_complement_chrom_reads(chr1_reads, chr1_len_odd)
         gt_chr1_rc_odd_upg = call_peaks_chromosome(
-            chr1_rc_odd, sigma=5.0, exclusion=20, min_reads=1.0, strand_symmetric_ties=True
+            chr1_rc_odd, sigma=5.0, exclusion=20, min_reads=1.0
         )
         cw_chr1_rc_odd_upg = pair_peaks(
-            gt_chr1_rc_odd_upg, method="optimal", up_distance=50, down_distance=100, binsize=1, unbiased_midpoint=True
+            gt_chr1_rc_odd_upg, up_distance=50, down_distance=100, binsize=1
         )
         upg_rc_odd_mids = sorted(chr1_len_odd + 1 - p.midpoint for p in cw_chr1_rc_odd_upg.pairs)
         upg_odd_mid_overlap = len(set(upg_exact_mids) & set(upg_rc_odd_mids))
@@ -797,8 +790,13 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
             f"unbiased (+:{ev_unb_motif['mean_signed_fwd']:+.2f}, -:{ev_unb_motif['mean_signed_rev']:+.2f} bp)"
         )
 
-        # 3.3 CWPair --weighted-mode & -m optimal
-        cw_12141_f1_unw = cw_12141_f1  # unweighted mode on -F 1 -f 0
+        # 3.3 CWPair weighted mode (modern default) vs legacy unweighted mode & optimal vs mode
+        cw_12141_f1_unw = pair_peaks(
+            peaks_12141_f1, method="mode", up_distance=50, down_distance=100, binsize=1, weighted_mode=False
+        )
+        cw_12467_f1_unw = pair_peaks(
+            peaks_12467_f1, method="mode", up_distance=50, down_distance=100, binsize=1, weighted_mode=False
+        )
         cw_12141_f1_w = pair_peaks(
             peaks_12141_f1, method="mode", up_distance=50, down_distance=100, binsize=1, weighted_mode=True
         )
@@ -807,11 +805,15 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
         )
         cw_12141_f5_mode = cw_sym_exact
         cw_12467_f5_peaks = read_called_peaks(gt_12467_f5)
-        cw_12467_f5_mode = pair_peaks(cw_12467_f5_peaks, method="mode", up_distance=50, down_distance=100, binsize=1)
+        cw_12467_f5_mode = pair_peaks(
+            cw_12467_f5_peaks, method="mode", up_distance=50, down_distance=100, binsize=1, weighted_mode=False
+        )
         cw_12467_f5_mode_w = pair_peaks(
             cw_12467_f5_peaks, method="mode", up_distance=50, down_distance=100, binsize=1, weighted_mode=True
         )
-        cw_12467_f5_opt = pair_peaks(cw_12467_f5_peaks, method="optimal", up_distance=50, down_distance=100, binsize=1)
+        cw_12467_f5_opt = pair_peaks(
+            cw_12467_f5_peaks, method="optimal", up_distance=50, down_distance=100, binsize=1, weighted_mode=False
+        )
         cw_12467_f5_opt_w = pair_peaks(
             cw_12467_f5_peaks, method="optimal", up_distance=50, down_distance=100, binsize=1, weighted_mode=True
         )
@@ -834,8 +836,8 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
 
         log("\n3.3 CWPair --weighted-mode (noisy -F 1 -f 0 & deep 12467 -F 5) & -m optimal:")
         log(
-            f"  Noisy -F 1 preview_mode: 12141 unweighted={cw_12141_f1_unw.preview_mode} bp vs --weighted-mode={cw_12141_f1_w.preview_mode} bp | "
-            f"12467 unweighted={cw_12467_f1.preview_mode} bp vs --weighted-mode={cw_12467_f1_w.preview_mode} bp "
+            f"  Noisy -F 1 preview_mode: 12141 unweighted={cw_12141_f1_unw.preview_mode} bp vs weighted={cw_12141_f1_w.preview_mode} bp | "
+            f"12467 unweighted={cw_12467_f1_unw.preview_mode} bp vs weighted={cw_12467_f1_w.preview_mode} bp "
             f"(high-conf Reb1 mode={cw_12141_q01.final_mode} bp)"
         )
         log(
@@ -1034,6 +1036,68 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
                 )
             log(f"  {regime_name:<18} | " + " | ".join(row_parts))
 
+        # 3.7 Direct comparison: Stage-1 (pre-cwpair) vs Stage-2 (post-cwpair) thresholding (modern defaults)
+        log("\n3.7 Stage-1 (pre-cwpair) vs Stage-2 (post-cwpair) Thresholding on Real Reb1 (modern defaults):")
+        cw_s1_perm_1 = pair_peaks(peaks_12141_f1, up_distance=50, down_distance=100, binsize=1)
+        cw_s1_perm_2 = pair_peaks(peaks_12467_f1, up_distance=50, down_distance=100, binsize=1)
+        cw_s1_preq_1 = pair_peaks(peaks_12141_q01, up_distance=50, down_distance=100, binsize=1)
+        cw_s1_preq_2 = pair_peaks(peaks_12467_q01, up_distance=50, down_distance=100, binsize=1)
+        cw_s2_postq_1 = pair_peaks(peaks_12141_f1, up_distance=50, down_distance=100, binsize=1, max_qvalue=0.01)
+        cw_s2_postq_2 = pair_peaks(peaks_12467_f1, up_distance=50, down_distance=100, binsize=1, max_qvalue=0.01)
+        cw_s2_postp15_1 = pair_peaks(peaks_12141_f1, up_distance=50, down_distance=100, binsize=1, pair_threshold=15.0)
+        cw_s2_postp15_2 = pair_peaks(peaks_12467_f1, up_distance=50, down_distance=100, binsize=1, pair_threshold=15.0)
+
+        stage_comp: dict[str, dict] = {}
+        for key, label, c1, c2 in (
+            ("permissive_f1", "1. Permissive -F 1 -> cwpair (no filter)", cw_s1_perm_1, cw_s1_perm_2),
+            ("pre_cwpair_q01", "2. Pre-cwpair: genetrack --max-qvalue 0.01 -> cwpair", cw_s1_preq_1, cw_s1_preq_2),
+            ("post_cwpair_q01", "3. Post-cwpair: genetrack -F 1 -> cwpair --max-qvalue 0.01", cw_s2_postq_1, cw_s2_postq_2),
+            ("post_cwpair_p15", "4. Post-cwpair: genetrack -F 1 -> cwpair -P 15", cw_s2_postp15_1, cw_s2_postp15_2),
+        ):
+            ev1 = evaluate_against_truth([(p.chrom, p.midpoint) for p in c1.pairs], motif_12141, window_bp=25)
+            ev2 = evaluate_against_truth([(p.chrom, p.midpoint) for p in c2.pairs], motif_12467, window_bp=25)
+            rm_c = match_replicates(
+                {1: pairs_to_rep_peaks(c1.pairs, 1), 2: pairs_to_rep_peaks(c2.pairs, 2)},
+                method="closest", distance=50, num_required=2, estimate_fdr=True, fdr_shift_bp=500,
+            )
+            ev_rm1 = evaluate_against_truth([(g.chrom, g.midpoint) for g in rm_c.groups], motif_12141, window_bp=25)
+            ev_rm2 = evaluate_against_truth([(g.chrom, g.midpoint) for g in rm_c.groups], motif_12467, window_bp=25)
+            stage_comp[key] = {
+                "pairs_12141": len(c1.pairs),
+                "pairs_12467": len(c2.pairs),
+                "ev_12141": ev1,
+                "ev_12467": ev2,
+                "rm_groups": len(rm_c.groups),
+                "rm_empirical_fdr": rm_c.empirical_fdr,
+                "ev_rm_12141": ev_rm1,
+                "ev_rm_12467": ev_rm2,
+            }
+            log(f"  {label}")
+            log(
+                f"    12141: {len(c1.pairs):>6,} pairs | motif recall={100*ev1['recall']:6.2f}% ({ev1['truth_hits']}/{ev1['n_truth']}) | "
+                f"prec={100*ev1['precision']:5.2f}% | med_offset={ev1['median_abs_offset']:.1f} bp"
+            )
+            log(
+                f"    12467: {len(c2.pairs):>6,} pairs | motif recall={100*ev2['recall']:6.2f}% ({ev2['truth_hits']}/{ev2['n_truth']}) | "
+                f"prec={100*ev2['precision']:5.2f}% | med_offset={ev2['median_abs_offset']:.1f} bp"
+            )
+            log(
+                f"    RepMatch (-d 50 -r 2): {len(rm_c.groups):>5,} groups | empirical_fdr={100*(rm_c.empirical_fdr or 0.0):5.2f}% | "
+                f"12141 recall={100*ev_rm1['recall']:5.2f}% (prec={100*ev_rm1['precision']:5.2f}%) | "
+                f"12467 recall={100*ev_rm2['recall']:5.2f}% (prec={100*ev_rm2['precision']:5.2f}%)"
+            )
+
+        rescued_12141 = stage_comp["post_cwpair_q01"]["ev_12141"]["truth_hits"] - stage_comp["pre_cwpair_q01"]["ev_12141"]["truth_hits"]
+        rescued_12467 = stage_comp["post_cwpair_q01"]["ev_12467"]["truth_hits"] - stage_comp["pre_cwpair_q01"]["ev_12467"]["truth_hits"]
+        rescued_rm_12141 = stage_comp["post_cwpair_q01"]["ev_rm_12141"]["truth_hits"] - stage_comp["pre_cwpair_q01"]["ev_rm_12141"]["truth_hits"]
+        rescued_rm_12467 = stage_comp["post_cwpair_q01"]["ev_rm_12467"]["truth_hits"] - stage_comp["pre_cwpair_q01"]["ev_rm_12467"]["truth_hits"]
+        log(
+            f"  --> Post-cwpair --max-qvalue 0.01 rescues strand-imbalanced Reb1 motifs vs pre-cwpair: "
+            f"+{rescued_12141} on 12141, +{rescued_12467} on 12467 "
+            f"(+{rescued_rm_12141} / +{rescued_rm_12467} after RepMatch, FDR={100*(stage_comp['post_cwpair_q01']['rm_empirical_fdr'] or 0.0):.2f}%)"
+        )
+
+        results["stage1_vs_stage2"] = stage_comp
         results["upgrades"] = {
             "stats_f1_12141_pairs": len(cw_12141_f1.pairs),
             "stats_q01_12141_pairs": len(cw_12141_q01.pairs),
@@ -1059,7 +1123,7 @@ def run_validation(data_dir: Path = DEFAULT_DATA_DIR, quiet: bool = False) -> di
             "rc_chr1_upg_mean_shift": upg_mean_signed_shift,
             "weighted_mode_12141_unw": cw_12141_f1_unw.preview_mode,
             "weighted_mode_12141_w": cw_12141_f1_w.preview_mode,
-            "weighted_mode_12467_unw": cw_12467_f1.preview_mode,
+            "weighted_mode_12467_unw": cw_12467_f1_unw.preview_mode,
             "weighted_mode_12467_w": cw_12467_f1_w.preview_mode,
             "optimal_vs_mode_12141_pairs": (len(cw_12141_f5_mode.pairs), len(cw_12141_f5_floor.pairs)),
             "optimal_vs_mode_12467_pairs": (len(cw_12467_f5_mode.pairs), len(cw_12467_f5_opt.pairs)),

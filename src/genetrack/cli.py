@@ -4,10 +4,9 @@ Provides both standalone backward-compatible entry points:
 - ``genetrack``
 - ``cwpair``
 - ``repmatch``
-- ``gff2repmatch``
 
 and a unified subcommand CLI:
-- ``egc-genetrack`` (``call``, ``pair``, ``repmatch``, ``bam2idx``, ``gff2repmatch``, ``pipeline``)
+- ``egc-genetrack`` (``call``, ``pair``, ``repmatch``, ``bam2idx``, ``pipeline``)
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ import sys
 from typing import Sequence
 
 from .caller import stream_peaks_file
-from .convert import convert_genetrack_to_repmatch_gff
 from .cwpair import process_cwpair_file, write_cwpair_statistics
 from .io import iter_reads_chromosomes, write_scidx
 from .models import RepMatchResult
@@ -226,21 +224,6 @@ def _add_genetrack_args(parser: argparse.ArgumentParser) -> None:
         help="Optional path to also export extracted reads as a 1-based scIDX file (single input).",
     )
     parser.add_argument(
-        "--legacy-exclusion",
-        action="store_true",
-        help="Rank exclusion candidates by raw read sum before smoothed height (legacy v2 tie order).",
-    )
-    parser.add_argument(
-        "--normalize-kernel",
-        action="store_true",
-        help="Normalize the discrete Gaussian kernel to sum to 1.0 (useful for sub-bp sigma < 1).",
-    )
-    parser.add_argument(
-        "--strand-symmetric-ties",
-        action="store_true",
-        help="Break exclusion coordinate ties toward larger coordinates on '-' strand for exact reverse-complement symmetry.",
-    )
-    parser.add_argument(
         "--stats",
         dest="compute_stats",
         action="store_true",
@@ -257,6 +240,12 @@ def _add_genetrack_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=None,
         help="Optional BH q-value threshold (e.g. 0.01) to filter called peaks (enables --stats).",
+    )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        default=False,
+        help="Use 2011 legacy exclusion ranking and tie-breaking heuristics.",
     )
     parser.add_argument(
         "--estimate-resources",
@@ -304,10 +293,8 @@ def _run_genetrack_args(args: argparse.Namespace) -> int:
             fmt=args.fmt,
             write_bedgraph=args.bedgraph,
             export_idx=args.export_idx,
-            legacy_exclusion=args.legacy_exclusion,
+            legacy=args.legacy,
             midpoint_stranded=args.midpoint_stranded,
-            normalize_kernel=args.normalize_kernel,
-            strand_symmetric_ties=args.strand_symmetric_ties,
             compute_stats=args.compute_stats,
             control_path=args.control_path,
             max_qvalue=args.max_qvalue,
@@ -350,9 +337,9 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-m",
         "--method",
-        choices=["mode", "closest", "largest", "optimal", "all"],
-        default="mode",
-        help="Watson-Crick matching method (default: mode).",
+        choices=["optimal", "mode", "closest", "largest", "all"],
+        default=None,
+        help="Watson-Crick matching method (default: optimal; mode when --legacy is set).",
     )
     parser.add_argument(
         "-u",
@@ -376,13 +363,36 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
         help="Histogram bin width for mode calculation and plots (default: 1, no binning).",
     )
     parser.add_argument(
+        "-P",
+        "--pair-filter",
+        dest="pair_threshold",
+        type=float,
+        default=0.0,
+        help="Post-pairing filter on combined W+C read sum (> value if >=1, or fraction of 95th-percentile pairs if <1; default: 0, off).",
+    )
+    parser.add_argument(
+        "--stats",
+        dest="compute_stats",
+        action="store_true",
+        default=False,
+        help="Compute post-pairing local-background Poisson p-values and genome-wide BH q-values on paired events.",
+    )
+    parser.add_argument(
+        "--max-qvalue",
+        dest="max_qvalue",
+        type=float,
+        default=None,
+        help="Post-pairing Benjamini-Hochberg FDR cutoff (q <= value) on combined W+C pair signal; implies --stats.",
+    )
+    parser.add_argument(
         "-F",
+        "--strand-filter",
         "--threshold",
         "--absolute-threshold",
         dest="absolute_threshold",
         type=float,
         default=0.0,
-        help="Absolute read filter (>=1.0) or relative fraction (<1.0); default 0 (no filtering).",
+        help="Optional pre-pairing single-strand read filter (>=1.0 absolute or <1.0 relative fraction); default 0 (off).",
     )
     parser.add_argument(
         "-f",
@@ -390,7 +400,7 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
         dest="rel_threshold",
         type=float,
         default=None,
-        help="Relative filter as percentage (e.g. 5 -> 5%% of 95th percentile) or fraction (<1.0).",
+        help="Optional pre-pairing single-strand relative filter as percentage (e.g. 5 -> 5%% of 95th percentile) or fraction (<1.0).",
     )
     parser.add_argument(
         "-p",
@@ -425,14 +435,10 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", default=None, help="Explicit output directory.")
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib plots.")
     parser.add_argument(
-        "--weighted-mode",
+        "--legacy",
         action="store_true",
-        help="Weight candidate C-W distance mode histogram bins by min(watson_val, crick_val).",
-    )
-    parser.add_argument(
-        "--unbiased-midpoint",
-        action="store_true",
-        help="Use round-half-to-even for odd-distance pair midpoints (eliminates -0.5 bp floor bias).",
+        default=False,
+        help="Use 2011 legacy greedy mode pairing, unweighted mode histogram, and floored midpoints.",
     )
     parser.add_argument(
         "--strict-gff3",
@@ -471,9 +477,10 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
         return 1
 
     if args.estimate_resources:
+        eff_method = args.method if args.method is not None else ("mode" if args.legacy else "optimal")
         est = estimate_cwpair_resources(
             files,
-            method=args.method,
+            method=eff_method,
             sort_score=args.sort_score,
             low_memory=args.low_memory,
         )
@@ -491,6 +498,9 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
             down_distance=args.down_distance,
             binsize=args.binsize,
             threshold=threshold,
+            pair_threshold=args.pair_threshold,
+            compute_stats=args.compute_stats,
+            max_qvalue=args.max_qvalue,
             fmt=args.fmt,
             plot_format=args.plot_format,
             sort_chrom=args.sort_chromosome,
@@ -499,8 +509,7 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
             generate_plots=not args.no_plots,
             low_memory=args.low_memory,
             strict_gff3=args.strict_gff3,
-            weighted_mode=args.weighted_mode,
-            unbiased_midpoint=args.unbiased_midpoint,
+            legacy=args.legacy,
         )
         all_stats.extend(stats)
     if len(files) > 1:
@@ -598,14 +607,9 @@ def _add_repmatch_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib histograms.")
     parser.add_argument(
         "--normalization",
-        choices=["legacy", "deseq", "shared"],
-        default="legacy",
-        help="Cross-replicate count normalization strategy (default: legacy; options: legacy, deseq, shared).",
-    )
-    parser.add_argument(
-        "--order-independent",
-        action="store_true",
-        help="Use global pooled value-descending seeding so replicate matching is invariant to CLI file order.",
+        choices=["deseq", "shared", "legacy"],
+        default=None,
+        help="Cross-replicate normalization (default: deseq; legacy when --legacy is set).",
     )
     parser.add_argument(
         "--max-span",
@@ -628,6 +632,12 @@ def _add_repmatch_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=500,
         help="Coordinate shift (bp) per replicate for --estimate-fdr null pass (default: 500).",
+    )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        default=False,
+        help="Use 2011 legacy CLI-order-dependent seeding and naive per-replicate median normalization.",
     )
     parser.add_argument(
         "--strict-gff3",
@@ -711,11 +721,11 @@ def _run_repmatch_args(args: argparse.Namespace) -> int:
         temp_dir=args.temp_dir,
         strict_gff3=args.strict_gff3,
         normalization=args.normalization,
-        order_independent=args.order_independent,
         max_span=args.max_span,
         missing_as_zero=args.missing_as_zero,
         estimate_fdr=args.estimate_fdr,
         fdr_shift_bp=args.fdr_shift,
+        legacy=args.legacy,
     )
     for res in results:
         n_groups, n_orphans = _repmatch_counts(res)
@@ -750,60 +760,7 @@ def repmatch_main(argv: Sequence[str] | None = None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 4. gff2repmatch CLI (replaces convert_Genetrack-GFF_to_RepMatch-GFF.pl)
-# ---------------------------------------------------------------------------
-
-
-def _add_gff2repmatch_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("input_gff", help="Input GeneTrack GFF file (plain or .gz).")
-    parser.add_argument(
-        "fragment_size",
-        type=int,
-        help="Fragment size / cw_distance value (bp) to assign in output GFF.",
-    )
-    parser.add_argument("output_gff", help="Output RepMatch-compatible GFF file.")
-    parser.add_argument(
-        "--recenter",
-        action="store_true",
-        help="Recenter peak interval to 1-bp midpoint (start=center, end=center+1).",
-    )
-    parser.add_argument(
-        "--shift-strands",
-        action="store_true",
-        help="Shift '+' peaks by +fragment_size//2 and '-' peaks by -fragment_size//2 and recenter.",
-    )
-    parser.add_argument(
-        "--strict-gff3",
-        action="store_true",
-        help="Emit ##gff-version 3 header and 1-bp closed intervals (end == start) when recentering/shifting.",
-    )
-
-
-def _run_gff2repmatch_args(args: argparse.Namespace) -> int:
-    count = convert_genetrack_to_repmatch_gff(
-        args.input_gff,
-        args.output_gff,
-        fragment_size=args.fragment_size,
-        shift_strands=args.shift_strands,
-        recenter_to_midpoint=args.recenter,
-        strict_gff3=args.strict_gff3,
-    )
-    logger.info("Converted %d peaks -> %s", count, args.output_gff)
-    return 0
-
-
-def gff2repmatch_main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="gff2repmatch",
-        description="Convert GeneTrack GFF to RepMatch-compatible GFF (modern Python replacement for convert_Genetrack-GFF_to_RepMatch-GFF.pl).",
-    )
-    _add_gff2repmatch_args(parser)
-    args = parser.parse_args(argv)
-    return _run_gff2repmatch_args(args)
-
-
-# ---------------------------------------------------------------------------
-# 5. Unified egc-genetrack CLI (call, pair, repmatch, bam2idx, gff2repmatch, pipeline)
+# 4. Unified egc-genetrack CLI (call, pair, repmatch, bam2idx, pipeline)
 # ---------------------------------------------------------------------------
 
 
@@ -1003,10 +960,8 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             min_reads=args.min_reads,
             fmt="gff",
             write_bedgraph=args.bedgraph,
-            legacy_exclusion=args.legacy_exclusion,
+            legacy=args.legacy,
             midpoint_stranded=args.midpoint_stranded,
-            normalize_kernel=args.normalize_kernel,
-            strand_symmetric_ties=args.strand_symmetric_ties,
             compute_stats=args.compute_stats,
             control_path=args.control_path,
             max_qvalue=args.max_qvalue,
@@ -1040,13 +995,15 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
                 down_distance=args.cwpair_down,
                 binsize=args.cwpair_binsize,
                 threshold=args.cwpair_threshold,
+                pair_threshold=args.cwpair_pair_threshold,
+                compute_stats=args.cwpair_stats,
+                max_qvalue=args.cwpair_max_qvalue,
                 fmt="gff",
                 plot_format=args.plot_format,
                 generate_plots=not args.no_plots,
                 low_memory=cwpair_low_memory,
                 strict_gff3=args.strict_gff3,
-                weighted_mode=args.cwpair_weighted_mode,
-                unbiased_midpoint=args.cwpair_unbiased_midpoint,
+                legacy=args.legacy,
             )
             all_stats.extend(stats)
             if stats:
@@ -1094,11 +1051,11 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             temp_dir=args.repmatch_temp_dir,
             strict_gff3=args.strict_gff3,
             normalization=args.repmatch_normalization,
-            order_independent=args.repmatch_order_independent,
             max_span=args.repmatch_max_span,
             missing_as_zero=args.repmatch_missing_as_zero,
             estimate_fdr=args.repmatch_estimate_fdr,
             fdr_shift_bp=args.repmatch_fdr_shift,
+            legacy=args.legacy,
         )
         for res in results:
             n_groups, n_orphans = _repmatch_counts(res)
@@ -1177,11 +1134,6 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_b2i.add_argument("-q", "--quiet", action="store_true")
     p_b2i.set_defaults(func=_run_bam2idx_args)
 
-    # gff2repmatch
-    p_conv = sub.add_parser("gff2repmatch", help="Convert GeneTrack GFF to RepMatch GFF.")
-    _add_gff2repmatch_args(p_conv)
-    p_conv.set_defaults(func=_run_gff2repmatch_args)
-
     # pipeline
     p_pipe = sub.add_parser(
         "pipeline",
@@ -1215,21 +1167,48 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("-c", "--chrom", default=None)
     p_pipe.add_argument("-t", "--threads", type=int, default=1)
     p_pipe.add_argument("--bedgraph", action="store_true")
-    p_pipe.add_argument("--legacy-exclusion", action="store_true")
-    p_pipe.add_argument("--normalize-kernel", action="store_true")
-    p_pipe.add_argument("--strand-symmetric-ties", action="store_true")
     p_pipe.add_argument("--stats", dest="compute_stats", action="store_true")
     p_pipe.add_argument("--control", dest="control_path", default=None)
     p_pipe.add_argument("--max-qvalue", type=float, default=None)
     # CWPair options
     p_pipe.add_argument("--skip-cwpair", action="store_true", help="Pass GeneTrack peaks directly to RepMatch.")
-    p_pipe.add_argument("--cwpair-method", choices=["mode", "closest", "largest", "optimal"], default="mode")
+    p_pipe.add_argument(
+        "--cwpair-method",
+        choices=["optimal", "mode", "closest", "largest"],
+        default=None,
+        help="CWPair matching method (default: optimal; mode when --legacy is set).",
+    )
     p_pipe.add_argument("--cwpair-up", type=int, default=50)
     p_pipe.add_argument("--cwpair-down", type=int, default=100)
     p_pipe.add_argument("--cwpair-binsize", type=int, default=1)
-    p_pipe.add_argument("--cwpair-threshold", type=float, default=0.0)
-    p_pipe.add_argument("--cwpair-weighted-mode", action="store_true")
-    p_pipe.add_argument("--cwpair-unbiased-midpoint", action="store_true")
+    p_pipe.add_argument(
+        "-P",
+        "--cwpair-pair-filter",
+        dest="cwpair_pair_threshold",
+        type=float,
+        default=0.0,
+        help="Post-pairing filter on combined W+C read sum (> value if >=1, or fraction of 95th-percentile pairs if <1; default: 0, off).",
+    )
+    p_pipe.add_argument(
+        "--cwpair-stats",
+        action="store_true",
+        default=False,
+        help="Compute post-pairing local-background Poisson p-values and genome-wide BH q-values on paired events.",
+    )
+    p_pipe.add_argument(
+        "--cwpair-max-qvalue",
+        type=float,
+        default=None,
+        help="Post-pairing BH FDR cutoff (q <= value) on combined W+C pair signal; implies --cwpair-stats.",
+    )
+    p_pipe.add_argument(
+        "--cwpair-strand-filter",
+        "--cwpair-threshold",
+        dest="cwpair_threshold",
+        type=float,
+        default=0.0,
+        help="Optional pre-pairing single-strand read filter in CWPair (default: 0, off).",
+    )
     # RepMatch options
     p_pipe.add_argument("--skip-repmatch", action="store_true", help="Stop after GeneTrack/CWPair.")
     p_pipe.add_argument("--repmatch-method", choices=["closest", "largest", "all"], default="closest")
@@ -1240,10 +1219,10 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("--repmatch-up-limit", type=int, default=1000)
     p_pipe.add_argument(
         "--repmatch-normalization",
-        choices=["legacy", "deseq", "shared"],
-        default="legacy",
+        choices=["deseq", "shared", "legacy"],
+        default=None,
+        help="RepMatch cross-replicate normalization (default: deseq; legacy when --legacy is set).",
     )
-    p_pipe.add_argument("--repmatch-order-independent", action="store_true")
     p_pipe.add_argument("--repmatch-max-span", type=int, default=None)
     p_pipe.add_argument("--repmatch-missing-as-zero", action="store_true")
     p_pipe.add_argument("--repmatch-estimate-fdr", action="store_true")
@@ -1259,7 +1238,13 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     p_pipe.add_argument("--strand-aware", action="store_true")
-    # Shared output options
+    # Shared output & compatibility options
+    p_pipe.add_argument(
+        "--legacy",
+        action="store_true",
+        default=False,
+        help="Use 2011 legacy heuristics across GeneTrack, CWPair, and RepMatch.",
+    )
     p_pipe.add_argument("--strict-gff3", action="store_true")
     p_pipe.add_argument("-p", "--plot-format", choices=["png", "pdf", "svg"], default="pdf")
     p_pipe.add_argument("--no-plots", action="store_true")

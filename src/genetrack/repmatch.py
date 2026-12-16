@@ -760,6 +760,18 @@ def _match_partitions_standard(
     return all_groups, all_orphans
 
 
+def _resolve_repmatch_options(
+    *,
+    legacy: bool,
+    normalization: str | None,
+    order_independent: bool | None,
+) -> tuple[str, bool]:
+    """Resolve ``normalization`` and ``order_independent`` from ``legacy`` and explicit overrides."""
+    resolved_norm = ("legacy" if legacy else "deseq") if normalization is None else normalization
+    resolved_order_indep = (not legacy) if order_independent is None else order_independent
+    return resolved_norm, resolved_order_indep
+
+
 def _match_replicates_core(
     replicates: Mapping[int, Sequence[ReplicatePeak]],
     *,
@@ -771,18 +783,24 @@ def _match_replicates_core(
     up_limit: int = 1000,
     strand_aware: bool = False,
     replicate_files: Mapping[int, str] | None = None,
-    normalization: str = "legacy",
-    order_independent: bool = False,
+    normalization: str | None = None,
+    order_independent: bool | None = None,
     max_span: int | None = None,
     missing_as_zero: bool = False,
     estimate_fdr: bool = False,
     fdr_shift_bp: int = 500,
+    legacy: bool = False,
 ) -> tuple[RepMatchResult, dict[int, float]]:
+    resolved_norm, resolved_order_indep = _resolve_repmatch_options(
+        legacy=legacy,
+        normalization=normalization,
+        order_independent=order_independent,
+    )
     if method not in _VALID_METHODS:
         raise ValueError(f"Unsupported method {method!r}; expected one of {sorted(_VALID_METHODS)}")
-    if normalization not in _VALID_NORMALIZATIONS:
+    if resolved_norm not in _VALID_NORMALIZATIONS:
         raise ValueError(
-            f"Unsupported normalization {normalization!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
+            f"Unsupported normalization {resolved_norm!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
         )
     if distance < 0:
         raise ValueError(f"distance must be >= 0, got {distance}")
@@ -825,7 +843,7 @@ def _match_replicates_core(
         steps=steps,
         num_required=num_required,
         method=method,
-        order_independent=order_independent,
+        order_independent=resolved_order_indep,
         max_span=max_span,
         collect_orphans=True,
     )
@@ -865,7 +883,7 @@ def _match_replicates_core(
     global_median: float = legacy_global_median
     scales_arr: NDArray[np.float64] | None = None
 
-    if normalization == "legacy" or num_reps == 0 or not all_groups:
+    if resolved_norm == "legacy" or num_reps == 0 or not all_groups:
         scales_arr = _compute_compact_scales(
             rep_ids,
             legacy_rep_medians,
@@ -882,7 +900,7 @@ def _match_replicates_core(
                     complete_rows.append(row_vals)
 
         n_complete = len(complete_rows)
-        if normalization == "deseq":
+        if resolved_norm == "deseq":
             if n_complete >= 20 or (n_complete > 0 and num_reps == 2):
                 complete_mat = np.asarray(complete_rows, dtype=np.float64)
                 replicate_medians, global_median, scales_arr = _deseq_primary_from_matrix(
@@ -891,7 +909,7 @@ def _match_replicates_core(
             elif num_reps >= 3:
                 pair_weights, pair_deltas = _compute_pairwise_edges_from_groups(all_groups, rep_ids)
                 scales_arr = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
-        elif normalization == "shared":
+        elif resolved_norm == "shared":
             if n_complete > 0:
                 complete_mat = np.asarray(complete_rows, dtype=np.float64)
                 rep_meds_arr = np.median(complete_mat, axis=0)
@@ -969,7 +987,7 @@ def _match_replicates_core(
             steps=steps,
             num_required=num_required,
             method=method,
-            order_independent=order_independent,
+            order_independent=resolved_order_indep,
             max_span=max_span,
             collect_orphans=False,
         )
@@ -1013,12 +1031,13 @@ def match_replicates(
     up_limit: int = 1000,
     strand_aware: bool = False,
     replicate_files: Mapping[int, str] | None = None,
-    normalization: str = "legacy",
-    order_independent: bool = False,
+    normalization: str | None = None,
+    order_independent: bool | None = None,
     max_span: int | None = None,
     missing_as_zero: bool = False,
     estimate_fdr: bool = False,
     fdr_shift_bp: int = 500,
+    legacy: bool = False,
 ) -> RepMatchResult:
     """Match peaks across 2 or more replicates and normalize matched values.
 
@@ -1044,14 +1063,16 @@ def match_replicates(
     replicate_files:
         Optional mapping of ``replicate_id -> filename`` stored in the result.
     normalization:
-        Normalization mode: ``"legacy"`` (per-replicate matched median ratio),
-        ``"deseq"`` (DESeq2 median-of-ratios size factors with pairwise log-ratio
-        fallback), or ``"shared"`` (complete R-way shared-site medians with
-        pairwise fallback).
+        Normalization mode: ``"deseq"`` (DESeq2 median-of-ratios size factors
+        with pairwise log-ratio fallback), ``"shared"`` (complete R-way
+        shared-site medians with pairwise fallback), or ``"legacy"``
+        (per-replicate matched median ratio). When ``None``, defaults to
+        ``"legacy"`` if ``legacy=True`` else ``"deseq"``.
     order_independent:
         If ``True``, seed groups in global descending value order across all
         replicates and recruit partners symmetrically so input replicate order
-        does not bias matching.
+        does not bias matching. When ``None``, defaults to ``not legacy``
+        (``True`` in modern mode, ``False`` when ``legacy=True``).
     max_span:
         Optional maximum allowed total midpoint span ``max_mid - min_mid`` (bp)
         for any matched group, preventing single-linkage chaining.
@@ -1064,6 +1085,9 @@ def match_replicates(
     fdr_shift_bp:
         Coordinate shift increment (bp) per replicate for the null FDR pass
         (replicate ``r`` shifted by ``+(r - 1) * fdr_shift_bp``).
+    legacy:
+        If ``True``, restore 2011 legacy defaults (``normalization="legacy"``,
+        ``order_independent=False``) for any unspecified options.
     """
     result, _ = _match_replicates_core(
         replicates,
@@ -1081,6 +1105,7 @@ def match_replicates(
         missing_as_zero=missing_as_zero,
         estimate_fdr=estimate_fdr,
         fdr_shift_bp=fdr_shift_bp,
+        legacy=legacy,
     )
     return result
 
@@ -3964,14 +3989,20 @@ def _process_repmatch_spooled(
     generate_plots: bool,
     temp_dir: str | Path | None = None,
     strict_gff3: bool = False,
-    normalization: str = "legacy",
-    order_independent: bool = False,
+    normalization: str | None = None,
+    order_independent: bool | None = None,
     max_span: int | None = None,
     missing_as_zero: bool = False,
     estimate_fdr: bool = False,
     fdr_shift_bp: int = 500,
+    legacy: bool = False,
 ) -> list[RepMatchResult]:
     """Two-pass out-of-core chromosome disk-spooled matching with exact genome-wide medians."""
+    resolved_norm, resolved_order_indep = _resolve_repmatch_options(
+        legacy=legacy,
+        normalization=normalization,
+        order_independent=order_independent,
+    )
     num_reps = len(files)
     rep_ids = list(range(1, num_reps + 1))
     is_gff = fmt_lower in {"gff", "gff3"}
@@ -4041,7 +4072,7 @@ def _process_repmatch_spooled(
                 for p in rep_val_paths:
                     rep_val_fhs.append(p.open("wb"))
                 pp_dist_fh = pp_dist_path.open("wb")
-                if normalization in {"deseq", "shared"}:
+                if resolved_norm in {"deseq", "shared"}:
                     complete_pos_fh = complete_pos_path.open("wb")
 
                 for c_pos, chrom in enumerate(sorted_chroms):
@@ -4075,7 +4106,7 @@ def _process_repmatch_spooled(
                         num_required=num_required,
                         method_id=method_id,
                         unlink_input=is_last_method,
-                        order_independent=order_independent,
+                        order_independent=resolved_order_indep,
                         max_span=max_span,
                         estimate_fdr=estimate_fdr,
                         fdr_shift_bp=fdr_shift_bp,
@@ -4186,7 +4217,7 @@ def _process_repmatch_spooled(
             scales_opt: NDArray[np.float64] | None = None
 
             try:
-                if normalization == "legacy" or total_groups == 0:
+                if resolved_norm == "legacy" or total_groups == 0:
                     scales_opt = _compute_compact_scales(
                         rep_ids,
                         legacy_rep_medians,
@@ -4194,7 +4225,7 @@ def _process_repmatch_spooled(
                         legacy_global_median,
                         total_groups,
                     )
-                elif normalization == "deseq":
+                elif resolved_norm == "deseq":
                     if n_complete_pos >= 20 or (n_complete_pos > 0 and num_reps == 2):
                         complete_mat = np.fromfile(complete_pos_path, dtype=np.float64).reshape(
                             -1, num_reps
@@ -4210,7 +4241,7 @@ def _process_repmatch_spooled(
                         scales_opt = _deseq_pairwise_from_edges(
                             num_reps, pair_weights, pair_deltas
                         )
-                elif normalization == "shared":
+                elif resolved_norm == "shared":
                     if n_complete_pos > 0:
                         complete_mat = np.fromfile(complete_pos_path, dtype=np.float64).reshape(
                             -1, num_reps
@@ -4421,14 +4452,20 @@ def _process_repmatch_compact(
     temp_dir: str | Path | None = None,
     estimated_peaks: int | None = None,
     strict_gff3: bool = False,
-    normalization: str = "legacy",
-    order_independent: bool = False,
+    normalization: str | None = None,
+    order_independent: bool | None = None,
     max_span: int | None = None,
     missing_as_zero: bool = False,
     estimate_fdr: bool = False,
     fdr_shift_bp: int = 500,
+    legacy: bool = False,
 ) -> list[RepMatchResult]:
     """Execute end-to-end compact columnar + Numba matching and streaming output."""
+    resolved_norm, resolved_order_indep = _resolve_repmatch_options(
+        legacy=legacy,
+        normalization=normalization,
+        order_independent=order_independent,
+    )
     if spool_threshold < 0:
         raise ValueError(f"spool_threshold must be >= 0, got {spool_threshold}")
 
@@ -4461,12 +4498,13 @@ def _process_repmatch_compact(
             generate_plots=generate_plots,
             temp_dir=temp_dir,
             strict_gff3=strict_gff3,
-            normalization=normalization,
-            order_independent=order_independent,
+            normalization=resolved_norm,
+            order_independent=resolved_order_indep,
             max_span=max_span,
             missing_as_zero=missing_as_zero,
             estimate_fdr=estimate_fdr,
             fdr_shift_bp=fdr_shift_bp,
+            legacy=legacy,
         )
 
     num_reps = len(files)
@@ -4491,7 +4529,7 @@ def _process_repmatch_compact(
             distance_step=distance_step,
             num_required=num_required,
             release_partitions=(m_idx == n_methods - 1),
-            order_independent=order_independent,
+            order_independent=resolved_order_indep,
             max_span=max_span,
             estimate_fdr=estimate_fdr,
             fdr_shift_bp=fdr_shift_bp,
@@ -4540,7 +4578,7 @@ def _process_repmatch_compact(
         global_median: float = legacy_global_median
         scales_opt: NDArray[np.float64] | None = None
 
-        if normalization == "legacy" or total_groups == 0:
+        if resolved_norm == "legacy" or total_groups == 0:
             scales_opt = _compute_compact_scales(
                 rep_ids,
                 legacy_rep_medians,
@@ -4566,7 +4604,7 @@ def _process_repmatch_compact(
                 complete_mat = np.empty((0, num_reps), dtype=np.float64)
             n_complete = int(complete_mat.shape[0])
 
-            if normalization == "deseq":
+            if resolved_norm == "deseq":
                 if n_complete >= 20 or (n_complete > 0 and num_reps == 2):
                     replicate_medians, global_median, scales_opt = _deseq_primary_from_matrix(
                         complete_mat, rep_ids
@@ -4576,7 +4614,7 @@ def _process_repmatch_compact(
                         blocks, num_reps
                     )
                     scales_opt = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
-            elif normalization == "shared":
+            elif resolved_norm == "shared":
                 if n_complete > 0:
                     rep_meds_arr = np.median(complete_mat, axis=0)
                     replicate_medians = {
@@ -4738,17 +4776,24 @@ def process_repmatch_files(
     spool_threshold: int = 10_000_000,
     temp_dir: str | Path | None = None,
     strict_gff3: bool = False,
-    normalization: str = "legacy",
-    order_independent: bool = False,
+    normalization: str | None = None,
+    order_independent: bool | None = None,
     max_span: int | None = None,
     missing_as_zero: bool = False,
     estimate_fdr: bool = False,
     fdr_shift_bp: int = 500,
+    legacy: bool = False,
 ) -> list[RepMatchResult]:
     """Run multi-replicate matching on replicate peak files or directories.
 
     Writes ``key.txt``, ``summary.<gff|txt>``, ``detail.txt``, ``orphan.txt``,
     and optional ``histogram.<plot_format>`` / ``combined.<plot_format>`` plots.
+
+    By default (``legacy=False``), uses modern defaults: DESeq2 median-of-ratios
+    normalization (``normalization="deseq"``) and input-order-independent
+    matching (``order_independent=True``). Pass ``legacy=True`` to restore 2011
+    legacy defaults (``normalization="legacy"``, ``order_independent=False``)
+    for any unspecified options.
 
     When ``low_memory=True``, runs the compact columnar NumPy + Numba matching
     and streaming serialization pipeline without materializing ``MatchedGroup``
@@ -4758,6 +4803,11 @@ def process_repmatch_files(
     keep peak RAM ~1 GB while preserving **100% exact genome-wide median
     normalization**.
     """
+    resolved_norm, resolved_order_indep = _resolve_repmatch_options(
+        legacy=legacy,
+        normalization=normalization,
+        order_independent=order_independent,
+    )
     fmt_lower = fmt.lower()
     if fmt_lower not in _VALID_FORMATS:
         raise ValueError(f"Unsupported output format {fmt!r}; expected one of {sorted(_VALID_FORMATS)}")
@@ -4770,9 +4820,9 @@ def process_repmatch_files(
         raise ValueError(
             f"Unsupported method {method!r}; expected 'closest', 'largest', or 'all'"
         )
-    if normalization not in _VALID_NORMALIZATIONS:
+    if resolved_norm not in _VALID_NORMALIZATIONS:
         raise ValueError(
-            f"Unsupported normalization {normalization!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
+            f"Unsupported normalization {resolved_norm!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
         )
     if distance < 0:
         raise ValueError(f"distance must be >= 0, got {distance}")
@@ -4840,12 +4890,13 @@ def process_repmatch_files(
             temp_dir=temp_dir,
             estimated_peaks=est.estimated_peaks,
             strict_gff3=strict_gff3,
-            normalization=normalization,
-            order_independent=order_independent,
+            normalization=resolved_norm,
+            order_independent=resolved_order_indep,
             max_span=max_span,
             missing_as_zero=missing_as_zero,
             estimate_fdr=estimate_fdr,
             fdr_shift_bp=fdr_shift_bp,
+            legacy=legacy,
         )
 
     replicates: dict[int, list[ReplicatePeak]] = {}
@@ -4865,12 +4916,13 @@ def process_repmatch_files(
             up_limit=up_limit,
             strand_aware=strand_aware,
             replicate_files=replicate_files,
-            normalization=normalization,
-            order_independent=order_independent,
+            normalization=resolved_norm,
+            order_independent=resolved_order_indep,
             max_span=max_span,
             missing_as_zero=missing_as_zero,
             estimate_fdr=estimate_fdr,
             fdr_shift_bp=fdr_shift_bp,
+            legacy=legacy,
         )
         results.append(result)
 

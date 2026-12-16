@@ -1353,15 +1353,26 @@ def test_strand_symmetric_ties_exact_reverse_complement_invariance() -> None:
         rev_cnt=rev_cnt,
     )
 
-    # Default (strand_symmetric_ties=False): both strands break ties toward smaller coord
-    p_default = call_peaks_chromosome(
-        cr, sigma=1.5, exclusion=20, min_reads=1.0, strand_symmetric_ties=False
+    # Explicit strand_symmetric_ties=False (and legacy=True): both strands break ties toward smaller coord
+    for kwargs in ({"strand_symmetric_ties": False}, {"legacy": True}):
+        p_asym = call_peaks_chromosome(
+            cr, sigma=1.5, exclusion=20, min_reads=1.0, **kwargs
+        )
+        fwd_asym = [p.index for p in p_asym if p.strand == "+"]
+        rev_asym = [p.index for p in p_asym if p.strand == "-"]
+        assert 1000 in fwd_asym
+        # Mirror of [1000, 1001] is [9000, 9001]; asymmetric mode picks 9000 (not mirror 9001!)
+        assert 9000 in rev_asym
+
+    # Modern default (legacy=False, strand_symmetric_ties=None -> True): exact mirror automatically
+    p_modern_default = call_peaks_chromosome(
+        cr, sigma=1.5, exclusion=20, min_reads=1.0
     )
-    fwd_def = [p.index for p in p_default if p.strand == "+"]
-    rev_def = [p.index for p in p_default if p.strand == "-"]
-    assert 1000 in fwd_def
-    # Mirror of [1000, 1001] is [9000, 9001]; default picks 9000 (not mirror 9001!)
-    assert 9000 in rev_def
+    f_mod = sorted([p for p in p_modern_default if p.strand == "+"], key=lambda p: p.index)
+    r_mod = sorted([p for p in p_modern_default if p.strand == "-"], key=lambda p: -p.index)
+    assert len(f_mod) == len(r_mod) >= 3
+    for fp, rp in zip(f_mod, r_mod):
+        assert rp.index == chrom_len + 1 - fp.index
 
     # With strand_symmetric_ties=True: exact mirror across Numba/Python & legacy/default
     for legacy_excl in (False, True):
@@ -1687,6 +1698,225 @@ def test_strand_symmetric_ties_palindromic_plateau_float64_rc_invariance(
         ("-" if p.strand == "+" else "+", chrom_len + 1 - p.index, p.value)
         for p in peaks_rc_c
     )
+
+
+def test_local_bg_always_computed_and_gff_roundtrip(tmp_path: Path) -> None:
+    """Exact tag-level local_bg is always computed (even when compute_stats=False) and roundtrips GFF."""
+    # Single isolated peak at 5000 (25 reads) -> chrom baseline mu = (25 / 10_000) * 21
+    cr_iso = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([5000], dtype=np.int64),
+        fwd_cnt=np.array([25], dtype=np.int64),
+        rev_pos=np.array([5035], dtype=np.int64),
+        rev_cnt=np.array([15], dtype=np.int64),
+    )
+    peaks_no_stats = call_peaks_chromosome(
+        cr_iso, sigma=5.0, exclusion=20, min_reads=1.0, compute_stats=False
+    )
+    assert len(peaks_no_stats) == 2
+    by_strand = {p.strand: p for p in peaks_no_stats}
+    assert by_strand["+"].local_bg == pytest.approx((25.0 / 10_000.0) * 21.0, rel=1e-12)
+    assert by_strand["-"].local_bg == pytest.approx((15.0 / 10_000.0) * 21.0, rel=1e-12)
+    assert by_strand["+"].neg_log10_pvalue == -1.0
+    assert by_strand["+"].neg_log10_qvalue == -1.0
+
+    # Peak embedded in denser 1 kb flanking background (1 read every 20 bp in [4500..5500])
+    flank_pos = np.arange(4500, 5501, 20, dtype=np.int64)
+    flank_cnt = np.ones(flank_pos.size, dtype=np.int64)
+    flank_cnt[np.searchsorted(flank_pos, 5000)] = 40
+    cr_flank = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=flank_pos,
+        fwd_cnt=flank_cnt,
+        rev_pos=np.array([5035], dtype=np.int64),
+        rev_cnt=np.array([20], dtype=np.int64),
+    )
+    # 1 kb window around 5000 is [4500, 5500] (width 1001); peak [4990, 5010] (width 21) has value 40
+    # Total reads in [4500, 5500] = 50 + 40 = 90 -> flank_sum = 50 across flank_w = 980 -> mu = (50/980)*21
+    p_flank = call_peaks_chromosome(
+        cr_flank, sigma=5.0, exclusion=20, min_reads=5.0, compute_stats=False
+    )
+    f_peak = next(p for p in p_flank if p.strand == "+")
+    assert f_peak.local_bg == pytest.approx((50.0 / 980.0) * 21.0, rel=1e-12)
+
+    # File-level compute_stats=False: stream_peaks_file and call_peaks_file are byte-identical
+    # and emit ;bg=... (without ;pvalue=) that roundtrips through read_called_peaks
+    scidx_path = write_scidx([cr_flank], tmp_path / "flank.scidx")
+    out_c, peaks_c = call_peaks_file(
+        scidx_path,
+        output_path=tmp_path / "bg_collect.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=5.0,
+        fmt="gff",
+        compute_stats=False,
+    )
+    out_s, n_s = stream_peaks_file(
+        scidx_path,
+        output_path=tmp_path / "bg_stream.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=5.0,
+        fmt="gff",
+        compute_stats=False,
+    )
+    assert n_s == len(peaks_c) == 2
+    assert out_s.read_bytes() == out_c.read_bytes()
+    gff_text = out_c.read_text(encoding="utf-8")
+    assert ";bg=" in gff_text
+    assert ";pvalue=" not in gff_text
+    reloaded = read_called_peaks(out_c)
+    for orig, back in zip(peaks_c, reloaded):
+        assert back.local_bg == pytest.approx(orig.local_bg, abs=1e-6)
+        assert back.neg_log10_pvalue == -1.0
+
+    # With control_path (depth-scaled): local_bg reflects scaled control mu and matches across stream/collect
+    ctrl_cr = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([5000], dtype=np.int64),
+        fwd_cnt=np.array([10], dtype=np.int64),
+        rev_pos=np.array([5035], dtype=np.int64),
+        rev_cnt=np.array([1], dtype=np.int64),
+    )
+    ctrl_idx = write_scidx([ctrl_cr], tmp_path / "ctrl.scidx")
+    out_cc, peaks_cc = call_peaks_file(
+        scidx_path,
+        output_path=tmp_path / "ctrl_bg_collect.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=5.0,
+        fmt="gff",
+        control_path=ctrl_idx,
+    )
+    out_cs, n_cs = stream_peaks_file(
+        scidx_path,
+        output_path=tmp_path / "ctrl_bg_stream.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=5.0,
+        fmt="gff",
+        control_path=ctrl_idx,
+    )
+    assert n_cs == len(peaks_cc) == 2
+    assert out_cs.read_bytes() == out_cc.read_bytes()
+    # total_treat = 90 + 20 = 110, total_ctrl = 10 + 1 = 11 -> scale = 10.0
+    # fwd control peak at 5000 has 10 reads -> scaled local_bg = 10 * 10.0 = 100.0
+    by_str_cc = {p.strand: p for p in peaks_cc}
+    assert by_str_cc["+"].local_bg == pytest.approx(100.0, rel=1e-12)
+    assert by_str_cc["-"].local_bg == pytest.approx(10.0, rel=1e-12)
+    ctrl_reloaded = read_called_peaks(out_cc)
+    for orig, back in zip(peaks_cc, ctrl_reloaded):
+        assert back.local_bg == pytest.approx(orig.local_bg, abs=1e-5)
+        assert back.neg_log10_pvalue == pytest.approx(orig.neg_log10_pvalue, abs=1e-3)
+        assert back.neg_log10_qvalue == pytest.approx(orig.neg_log10_qvalue, abs=1e-3)
+
+
+def test_modern_defaults_and_legacy_mode_resolution(tmp_path: Path) -> None:
+    """Modern defaults auto-normalize sub-bp sigma < 1 and enable RC ties; legacy=True restores 2011 behavior."""
+    # 1. Sub-bp sigma < 1.0 auto-normalizes in modern mode, NOT in legacy=True
+    cr_spike = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([500], dtype=np.int64),
+        fwd_cnt=np.array([20], dtype=np.int64),
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    k_norm_025, hw_025 = build_gaussian_kernel(0.25, normalize=True)
+    k_raw_025, _ = build_gaussian_kernel(0.25, normalize=False)
+
+    p_modern_025 = call_peaks_chromosome(cr_spike, sigma=0.25, exclusion=10)
+    p_legacy_025 = call_peaks_chromosome(cr_spike, sigma=0.25, exclusion=10, legacy=True)
+    p_override_false = call_peaks_chromosome(
+        cr_spike, sigma=0.25, exclusion=10, legacy=False, normalize_kernel=False
+    )
+    p_override_true = call_peaks_chromosome(
+        cr_spike, sigma=0.25, exclusion=10, legacy=True, normalize_kernel=True
+    )
+    assert p_modern_025[0].height == pytest.approx(20.0 * float(k_norm_025[hw_025]), rel=1e-12)
+    assert p_legacy_025[0].height == pytest.approx(20.0 * float(k_raw_025[hw_025]), rel=1e-12)
+    assert p_override_false[0].height == pytest.approx(p_legacy_025[0].height, rel=1e-12)
+    assert p_override_true[0].height == pytest.approx(p_modern_025[0].height, rel=1e-12)
+
+    # For sigma >= 1.0, modern default preserves exact analytical height 1/(sqrt(2*pi)*sigma)
+    for sigma_ge1 in (1.0, 5.0):
+        p_ge1 = call_peaks_chromosome(cr_spike, sigma=sigma_ge1, exclusion=20)
+        assert p_ge1[0].height == pytest.approx(
+            20.0 / (math.sqrt(2.0 * math.pi) * sigma_ge1), rel=1e-12
+        )
+
+    # 2. Combined shoulder-stealing + RC plateau test: legacy=True restores BOTH 2011 behaviors
+    #    while explicit overrides win over legacy=True / legacy=False.
+    chrom_len = 10_000
+    # Forward: shoulder-stealing triplet at [1000, 1008, 1015] + flat plateau [2000, 2001]
+    # Reverse: exact mirror of flat plateau at [8000, 8001]
+    cr_combo = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([1000, 1008, 1015, 2000, 2001], dtype=np.int64),
+        fwd_cnt=np.array([10, 4, 7, 10, 10], dtype=np.int64),
+        rev_pos=np.array([8000, 8001], dtype=np.int64),
+        rev_cnt=np.array([10, 10], dtype=np.int64),
+    )
+    p_mod = call_peaks_chromosome(cr_combo, sigma=2.0, exclusion=20, min_reads=1.0)
+    mod_fwd = [p.index for p in p_mod if p.strand == "+"]
+    mod_rev = [p.index for p in p_mod if p.strand == "-"]
+    assert 1000 in mod_fwd and 1008 not in mod_fwd  # height-first exclusion
+    assert 2000 in mod_fwd and mod_rev == [chrom_len + 1 - 2000]  # RC-symmetric (8001)
+
+    p_leg = call_peaks_chromosome(cr_combo, sigma=2.0, exclusion=20, min_reads=1.0, legacy=True)
+    leg_fwd = [p.index for p in p_leg if p.strand == "+"]
+    leg_rev = [p.index for p in p_leg if p.strand == "-"]
+    assert 1008 in leg_fwd and 1000 not in leg_fwd  # 2011 value-first shoulder stealing
+    assert 2000 in leg_fwd and leg_rev == [8000]  # 2011 left-biased tie break
+
+    # Explicit overrides against legacy=True
+    p_leg_ovr = call_peaks_chromosome(
+        cr_combo,
+        sigma=2.0,
+        exclusion=20,
+        min_reads=1.0,
+        legacy=True,
+        legacy_exclusion=False,
+        strand_symmetric_ties=True,
+    )
+    assert [(p.strand, p.index) for p in p_leg_ovr] == [(p.strand, p.index) for p in p_mod]
+
+    # File-level parity across stream_peaks_file and call_peaks_file for legacy=False and legacy=True
+    combo_idx = write_scidx([cr_combo], tmp_path / "combo.scidx")
+    for leg_flag in (False, True):
+        for fmt, ext in (("gff", "gff"), ("bed", "bed"), ("narrowpeak", "narrowPeak"), ("txt", "txt")):
+            out_c, peaks_c = call_peaks_file(
+                combo_idx,
+                output_path=tmp_path / f"combo_c_{leg_flag}.{ext}",
+                sigma=2.0,
+                exclusion=20,
+                min_reads=1.0,
+                fmt=fmt,
+                legacy=leg_flag,
+            )
+            out_s, n_s = stream_peaks_file(
+                combo_idx,
+                output_path=tmp_path / f"combo_s_{leg_flag}.{ext}",
+                sigma=2.0,
+                exclusion=20,
+                min_reads=1.0,
+                fmt=fmt,
+                legacy=leg_flag,
+            )
+            out_cf, peaks_cf = call_peaks_file(
+                combo_idx,
+                output_path=tmp_path / f"combo_cf_{leg_flag}.{ext}",
+                sigma=2.0,
+                exclusion=20,
+                min_reads=1.0,
+                fmt=fmt,
+                legacy=leg_flag,
+                collect_peaks=False,
+            )
+            assert n_s == len(peaks_c)
+            assert peaks_cf == []
+            assert out_s.read_bytes() == out_c.read_bytes()
+            assert out_cf.read_bytes() == out_c.read_bytes()
+
 
 
 

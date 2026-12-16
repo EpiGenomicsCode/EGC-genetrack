@@ -31,6 +31,7 @@ class CalledPeak:
     explicit_index: bool = False
     neg_log10_pvalue: float = -1.0
     neg_log10_qvalue: float = -1.0
+    local_bg: float = -1.0
 
     @property
     def midpoint(self) -> int:
@@ -53,6 +54,8 @@ class PeakPair:
     midpoint: int  # (watson.start + watson.end + crick.start + crick.end) // 4
     value: float  # watson.value + crick.value
     cw_distance: int  # crick.midpoint - watson.midpoint (exact int)
+    neg_log10_pvalue: float = -1.0
+    neg_log10_qvalue: float = -1.0
 
 
 @dataclass(slots=True)

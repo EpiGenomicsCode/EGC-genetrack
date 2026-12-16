@@ -113,14 +113,16 @@ def reb1_shared_data(tmp_path_factory: pytest.TempPathFactory) -> dict:
 
     _, peaks_12141_f5 = call_peaks_file(BAM_12141, output_path=gt_12141_f5, sigma=5.0, exclusion=20, min_reads=5.0)
     _, peaks_12467_f5 = call_peaks_file(BAM_12467, output_path=gt_12467_f5, sigma=5.0, exclusion=20, min_reads=5.0)
-    _, peaks_12141_q01 = call_peaks_file(
-        BAM_12141, output_path=gt_12141_q01, sigma=5.0, exclusion=20, min_reads=1.0,
-        compute_stats=True, max_qvalue=0.01,
+    _, peaks_12141_f1 = call_peaks_file(
+        BAM_12141, output_path=tmp / "12141_f1.gff", sigma=5.0, exclusion=20, min_reads=1.0,
+        compute_stats=True,
     )
-    _, peaks_12467_q01 = call_peaks_file(
-        BAM_12467, output_path=gt_12467_q01, sigma=5.0, exclusion=20, min_reads=1.0,
-        compute_stats=True, max_qvalue=0.01,
+    _, peaks_12467_f1 = call_peaks_file(
+        BAM_12467, output_path=tmp / "12467_f1.gff", sigma=5.0, exclusion=20, min_reads=1.0,
+        compute_stats=True,
     )
+    peaks_12141_q01 = [p for p in peaks_12141_f1 if p.neg_log10_qvalue is not None and p.neg_log10_qvalue >= 2.0]
+    peaks_12467_q01 = [p for p in peaks_12467_f1 if p.neg_log10_qvalue is not None and p.neg_log10_qvalue >= 2.0]
 
     cw_12141_f5 = pair_peaks(peaks_12141_f5, method="mode", up_distance=50, down_distance=100, binsize=1)
     cw_12467_f5 = pair_peaks(peaks_12467_f5, method="mode", up_distance=50, down_distance=100, binsize=1)
@@ -150,6 +152,10 @@ def reb1_shared_data(tmp_path_factory: pytest.TempPathFactory) -> dict:
         "gt_12141_f5": gt_12141_f5,
         "gt_12467_f5": gt_12467_f5,
         "peaks_12141_f5": peaks_12141_f5,
+        "peaks_12141_f1": peaks_12141_f1,
+        "peaks_12467_f1": peaks_12467_f1,
+        "peaks_12141_q01": peaks_12141_q01,
+        "peaks_12467_q01": peaks_12467_q01,
         "cw_12141_f5": cw_12141_f5,
         "cw_12467_f5": cw_12467_f5,
         "cw_12141_q01": cw_12141_q01,
@@ -249,15 +255,15 @@ def test_reb1_chr1_exact_reverse_complement_invariance(reb1_shared_data: dict) -
         rev_pos=(L_odd + 1 - chr1.fwd_pos)[::-1].copy(),
         rev_cnt=chr1.fwd_cnt[::-1].copy(),
     )
-    gt_fwd = call_peaks_chromosome(chr1, sigma=5.0, exclusion=20, min_reads=1.0, strand_symmetric_ties=True)
-    gt_rc = call_peaks_chromosome(rc, sigma=5.0, exclusion=20, min_reads=1.0, strand_symmetric_ties=True)
+    gt_fwd = call_peaks_chromosome(chr1, sigma=5.0, exclusion=20, min_reads=1.0)
+    gt_rc = call_peaks_chromosome(rc, sigma=5.0, exclusion=20, min_reads=1.0)
 
     fwd_peaks = sorted((p.strand, p.index, p.value) for p in gt_fwd)
     rc_peaks_mapped = sorted(("-" if p.strand == "+" else "+", L_odd + 1 - p.index, p.value) for p in gt_rc)
     assert fwd_peaks == rc_peaks_mapped
 
-    cw_fwd = pair_peaks(gt_fwd, method="optimal", up_distance=50, down_distance=100, binsize=1, unbiased_midpoint=True)
-    cw_rc = pair_peaks(gt_rc, method="optimal", up_distance=50, down_distance=100, binsize=1, unbiased_midpoint=True)
+    cw_fwd = pair_peaks(gt_fwd, up_distance=50, down_distance=100, binsize=1)
+    cw_rc = pair_peaks(gt_rc, up_distance=50, down_distance=100, binsize=1)
 
     assert len(cw_fwd.pairs) == len(cw_rc.pairs) > 500
     fwd_pairs = sorted((p.watson.index, p.crick.index, p.midpoint, p.cw_distance, p.value) for p in cw_fwd.pairs)
@@ -350,3 +356,62 @@ def test_reb1_strict_gff3_roundtrip_repmatch_parity(reb1_shared_data: dict, tmp_
     assert [(g.chrom, g.midpoint, g.peakpeak_distance) for g in rm_str.groups] == [
         (g.chrom, g.midpoint, g.peakpeak_distance) for g in rm_leg.groups
     ]
+
+
+def test_reb1_post_cwpair_thresholding_rescues_imbalanced_motifs(reb1_shared_data: dict) -> None:
+    """Post-cwpair max_qvalue=0.01 rescues strictly more Reb1 Motif_1_bound sites than pre-cwpair thresholding."""
+    motif_12141 = _load_bed_centers(MOTIF_12141)
+    motif_12467 = _load_bed_centers(MOTIF_12467)
+
+    # Pre-cwpair thresholding (modern defaults): genetrack -F 1 --max-qvalue 0.01 -> cwpair
+    cw_pre_1 = pair_peaks(reb1_shared_data["peaks_12141_q01"], up_distance=50, down_distance=100, binsize=1)
+    cw_pre_2 = pair_peaks(reb1_shared_data["peaks_12467_q01"], up_distance=50, down_distance=100, binsize=1)
+
+    # Post-cwpair FDR thresholding (modern defaults): permissive genetrack -F 1 -> cwpair --max-qvalue 0.01
+    cw_post_1 = pair_peaks(
+        reb1_shared_data["peaks_12141_f1"], up_distance=50, down_distance=100, binsize=1, max_qvalue=0.01
+    )
+    cw_post_2 = pair_peaks(
+        reb1_shared_data["peaks_12467_f1"], up_distance=50, down_distance=100, binsize=1, max_qvalue=0.01
+    )
+
+    rec_pre_1, _, _ = _recall_and_median_offset([(p.chrom, p.midpoint) for p in cw_pre_1.pairs], motif_12141, window_bp=25)
+    rec_pre_2, _, _ = _recall_and_median_offset([(p.chrom, p.midpoint) for p in cw_pre_2.pairs], motif_12467, window_bp=25)
+    rec_post_1, prec_post_1, _ = _recall_and_median_offset(
+        [(p.chrom, p.midpoint) for p in cw_post_1.pairs], motif_12141, window_bp=25
+    )
+    rec_post_2, prec_post_2, _ = _recall_and_median_offset(
+        [(p.chrom, p.midpoint) for p in cw_post_2.pairs], motif_12467, window_bp=25
+    )
+
+    # Post-cwpair FDR rescues strictly more bound motifs on both replicates while retaining high precision
+    assert rec_post_1 > rec_pre_1, f"Expected post-cwpair recall ({rec_post_1:.4f}) > pre-cwpair ({rec_pre_1:.4f}) on 12141"
+    assert rec_post_2 > rec_pre_2, f"Expected post-cwpair recall ({rec_post_2:.4f}) > pre-cwpair ({rec_pre_2:.4f}) on 12467"
+    assert rec_post_1 >= 0.95 and prec_post_1 >= 0.20
+    assert rec_post_2 >= 0.96 and prec_post_2 >= 0.15
+
+    # After RepMatch, post-cwpair also recovers strictly more motifs with low empirical spatial FDR (< 5%)
+    rm_pre = match_replicates(
+        {1: _pairs_to_rep(cw_pre_1.pairs, 1), 2: _pairs_to_rep(cw_pre_2.pairs, 2)},
+        method="closest", distance=50, num_required=2, estimate_fdr=True, fdr_shift_bp=500,
+    )
+    rm_post = match_replicates(
+        {1: _pairs_to_rep(cw_post_1.pairs, 1), 2: _pairs_to_rep(cw_post_2.pairs, 2)},
+        method="closest", distance=50, num_required=2, estimate_fdr=True, fdr_shift_bp=500,
+    )
+    rec_rm_pre, _, _ = _recall_and_median_offset([(g.chrom, g.midpoint) for g in rm_pre.groups], motif_12141, window_bp=25)
+    rec_rm_post, prec_rm_post, _ = _recall_and_median_offset(
+        [(g.chrom, g.midpoint) for g in rm_post.groups], motif_12141, window_bp=25
+    )
+    assert rec_rm_post > rec_rm_pre
+    assert prec_rm_post >= 0.20
+    assert rm_post.empirical_fdr is not None and rm_post.empirical_fdr < 0.05
+
+    # Also verify post-cwpair absolute pair_threshold (-P 15) works cleanly
+    cw_p15_1 = pair_peaks(
+        reb1_shared_data["peaks_12141_f1"], up_distance=50, down_distance=100, binsize=1, pair_threshold=15.0
+    )
+    rec_p15_1, prec_p15_1, _ = _recall_and_median_offset(
+        [(p.chrom, p.midpoint) for p in cw_p15_1.pairs], motif_12141, window_bp=25
+    )
+    assert rec_p15_1 > rec_pre_1 and prec_p15_1 >= 0.15
