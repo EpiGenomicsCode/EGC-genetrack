@@ -254,8 +254,8 @@ def build_toy_pe_dataset(out_dir: Path) -> tuple[Path, dict[str, Path]]:
             counts_r2[chrom][frag_start][0] += 1
             counts_all[chrom][frag_end][1] += 1
             counts_all[chrom][frag_start][0] += 1
-            mid = ((frag_end) * 2 - frag_len + 1) // 2
-            counts_mid[chrom][mid][1] += 1
+            mid = ((frag_start) * 2 + frag_len - 1) // 2
+            counts_mid[chrom][mid][0] += 1
 
     # Group 1 on chr1: R1 forward @ 1000 (12 pairs), R1 reverse @ 1035 (10 pairs)
     for i in range(12):

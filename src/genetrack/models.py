@@ -28,10 +28,19 @@ class CalledPeak:
     value: float  # Read count sum within [start, end]
     stddev: float = 0.0  # Population std dev of read coordinates in [start, end]
     height: float = 0.0  # Smoothed Gaussian height at `index`
+    explicit_index: bool = False
+    neg_log10_pvalue: float = -1.0
+    neg_log10_qvalue: float = -1.0
 
     @property
     def midpoint(self) -> int:
-        return (self.start + self.end) // 2
+        return self.index
+
+    @property
+    def center2(self) -> int:
+        if self.explicit_index or self.index != (self.start + self.end) // 2:
+            return 2 * self.index
+        return self.start + self.end
 
 
 @dataclass(slots=True)
@@ -134,3 +143,5 @@ class RepMatchResult:
     global_median: float
     global_median_distance: float
     replicate_count_hist: dict[int, int]
+    empirical_fdr: float | None = None
+    null_shifted_groups: int | None = None

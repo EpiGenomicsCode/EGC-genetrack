@@ -9,9 +9,21 @@ from __future__ import annotations
 
 import gzip
 from pathlib import Path
+import re
 from typing import TextIO
 
 __all__ = ["convert_genetrack_to_repmatch_gff"]
+
+_INDEX_ATTR_RE = re.compile(r"(?:^|;)\s*index\s*=\s*([-+]?\d+)(?:\s*(?:;|$))", re.IGNORECASE)
+
+
+def _parse_index_attr(attr_field: str) -> int | None:
+    if "index" not in attr_field.lower():
+        return None
+    match = _INDEX_ATTR_RE.search(attr_field)
+    if not match:
+        return None
+    return int(match.group(1))
 
 
 def _is_gzip_file(path: Path) -> bool:
@@ -51,6 +63,7 @@ def convert_genetrack_to_repmatch_gff(
     *,
     shift_strands: bool = False,
     recenter_to_midpoint: bool = False,
+    strict_gff3: bool = False,
 ) -> int:
     """Convert a GeneTrack GFF file to a RepMatch-compatible GFF file.
 
@@ -66,11 +79,17 @@ def convert_genetrack_to_repmatch_gff(
         ``+fragment_size // 2`` and ``-`` strand peaks by ``-fragment_size // 2``
         (clamped to ``>= 1``).
     shift_strands:
-        If ``True``, recenter to midpoint and apply strand-aware half-fragment
-        shifting, setting ``start = center`` and ``end = center + 1``.
+        If ``True``, recenter to summit (``index=`` attribute if present, else
+        ``(start + end) // 2``) and apply strand-aware half-fragment shifting,
+        setting ``start = center`` and ``end = center`` (when ``strict_gff3=True``)
+        or ``end = center + 1`` (legacy default).
     recenter_to_midpoint:
-        If ``True``, recenter to ``center = (start + end) // 2`` and set
-        ``start = center`` and ``end = center + 1``.
+        If ``True``, recenter to summit (``index=`` attribute if present, else
+        ``(start + end) // 2``) and set ``start = center`` and ``end = center``
+        (when ``strict_gff3=True``) or ``end = center + 1`` (legacy default).
+    strict_gff3:
+        If ``True``, emit a ``##gff-version 3`` header line and write 1-bp
+        closed intervals (``end = start``) when recentering or shifting.
 
     Returns
     -------
@@ -86,6 +105,8 @@ def convert_genetrack_to_repmatch_gff(
     converted = 0
 
     with _open_read(in_path) as fin, _open_write(out_path) as fout:
+        if strict_gff3:
+            fout.write("##gff-version 3\n")
         for raw_line in fin:
             line = raw_line.strip()
             if not line or line.startswith("#"):
@@ -104,7 +125,8 @@ def convert_genetrack_to_repmatch_gff(
 
             strand = cols[6].strip()
             if recenter_to_midpoint or shift_strands:
-                center = (start + end) // 2
+                idx_val = _parse_index_attr(cols[8]) if len(cols) >= 9 else None
+                center = idx_val if idx_val is not None else (start + end) // 2
                 if shift_strands:
                     if strand == "+":
                         center = max(1, center + half_frag)
@@ -113,7 +135,7 @@ def convert_genetrack_to_repmatch_gff(
                 else:
                     center = max(1, center)
                 out_start = center
-                out_end = center + 1
+                out_end = center if strict_gff3 else center + 1
             else:
                 out_start = start
                 out_end = end

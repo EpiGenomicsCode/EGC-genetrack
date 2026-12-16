@@ -42,13 +42,14 @@ try:
 except ImportError:  # pragma: no cover
     _HAS_NUMBA = False
 
-VALID_PAIR_METHODS = ("mode", "closest", "largest")
-VALID_CLI_METHODS = ("mode", "closest", "largest", "all")
+VALID_PAIR_METHODS = ("mode", "closest", "largest", "optimal")
+_LEGACY_ALL_METHODS = ("mode", "closest", "largest")
+VALID_CLI_METHODS = ("mode", "closest", "largest", "optimal", "all")
 VALID_SORT_ORDERS = ("asc", "desc", "none")
 VALID_FORMATS = ("gff", "gff3", "txt")
 VALID_PLOT_FORMATS = ("pdf", "png", "svg")
 
-_METHOD_TO_ID = {"mode": 0, "closest": 1, "largest": 2}
+_METHOD_TO_ID = {"mode": 0, "closest": 1, "largest": 2, "optimal": 3}
 _MAX_DENSE_HIST_BINS = 10_000_001
 _WRITE_CHUNK_SIZE = 16_384
 
@@ -98,7 +99,7 @@ class FrequencyDistribution:
         self.start: int = int(start)
         self.end: int = int(end)
         self.binsize: int = int(binsize)
-        self.counts: dict[int | float, int] = {}
+        self.counts: dict[int | float, int | float] = {}
 
     def get_bin(self, x: int | float) -> int | float:
         """Map distance ``x`` to its exact bin key."""
@@ -106,8 +107,8 @@ class FrequencyDistribution:
             return int(x)
         return self.start + ((x - self.start) // self.binsize) * self.binsize + self.binsize / 2.0
 
-    def add(self, x: int | float, count: int = 1) -> None:
-        """Record ``count`` observations at distance ``x``."""
+    def add(self, x: int | float, count: int | float = 1) -> None:
+        """Record ``count`` observations (or weight) at distance ``x``."""
         b = self.get_bin(x)
         self.counts[b] = self.counts.get(b, 0) + count
 
@@ -120,11 +121,11 @@ class FrequencyDistribution:
         best_bin, _ = max(nonzero, key=lambda kv: kv[1])
         return best_bin
 
-    def total(self) -> int:
+    def total(self) -> int | float:
         """Return the sum of all recorded counts."""
         return sum(c for c in self.counts.values() if c > 0)
 
-    def to_dict(self) -> dict[float, int]:
+    def to_dict(self) -> dict[float, int | float]:
         """Return a sorted dictionary of non-zero bin counts."""
         return {b: self.counts[b] for b in sorted(self.counts) if self.counts[b] > 0}
 
@@ -145,12 +146,13 @@ def _try_float(value: str, default: float = 0.0) -> float:
         return default
 
 
-def _parse_gff_attrs(attr_str: str) -> tuple[float, float]:
-    """Extract optional ``stddev`` and ``height`` from a GFF3 column-9 string."""
+def _parse_gff_attrs(attr_str: str) -> tuple[float, float, int | None]:
+    """Extract optional ``stddev``, ``height``, and ``index`` from a GFF3 column-9 string."""
     stddev = 0.0
     height = 0.0
+    parsed_index: int | None = None
     if not attr_str or attr_str == ".":
-        return stddev, height
+        return stddev, height, parsed_index
     for part in attr_str.split(";"):
         part = part.strip()
         if "=" not in part:
@@ -161,7 +163,49 @@ def _parse_gff_attrs(attr_str: str) -> tuple[float, float]:
             stddev = _try_float(val.strip(), 0.0)
         elif key == "height":
             height = _try_float(val.strip(), 0.0)
-    return stddev, height
+        elif key == "index":
+            parsed_index = _try_int(val.strip())
+    return stddev, height, parsed_index
+
+
+def _parse_gff_index_fast(attr_str: str) -> int | None:
+    """Fast-path extraction of optional ``index=<int>`` from GFF3 column 9."""
+    if len(attr_str) < 7:
+        return None
+    pos = attr_str.find("index=")
+    if pos != -1 and (pos == 0 or attr_str[pos - 1] in (";", " ", "\t")):
+        end = attr_str.find(";", pos + 6)
+        val_s = attr_str[pos + 6 :] if end == -1 else attr_str[pos + 6 : end]
+        return _try_int(val_s.strip())
+    if "index" not in attr_str.lower():
+        return None
+    for part in attr_str.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        if key.strip().lower() == "index":
+            return _try_int(val.strip())
+    return None
+
+
+def _peak_center2(p: CalledPeak) -> int:
+    """Return ``2 * index`` for explicit-summit peaks else ``start + end``."""
+    c2 = getattr(p, "center2", None)
+    if c2 is not None:
+        return int(c2)
+    if getattr(p, "explicit_index", False) or p.index != (p.start + p.end) // 2:
+        return 2 * int(p.index)
+    return int(p.start + p.end)
+
+
+def _compute_pair_midpoint(sum_c2: int, unbiased: bool) -> int:
+    """Compute pair midpoint from ``w_center2 + c_center2`` (floor or round-half-to-even)."""
+    q = sum_c2 // 4
+    if not unbiased:
+        return q
+    r = sum_c2 - 4 * q
+    return q + (1 if (r > 2 or (r == 2 and (q & 1) == 1)) else 0)
 
 
 def _is_gzip_file(path: Path) -> bool:
@@ -215,17 +259,18 @@ def parse_peak_file(path: str | Path) -> list[CalledPeak]:
                     chrom = cols[0]
                     value = _try_float(cols[5], 0.0)
                     strand = cols[6]
-                    stddev, height = _parse_gff_attrs(cols[8])
+                    stddev, height, parsed_index = _parse_gff_attrs(cols[8])
                     peaks.append(
                         CalledPeak(
                             chrom=chrom,
                             strand=strand,
-                            index=(start + end) // 2,
+                            index=parsed_index if parsed_index is not None else (start + end) // 2,
                             start=start,
                             end=end,
                             value=value,
                             stddev=stddev,
                             height=height,
+                            explicit_index=parsed_index is not None,
                         )
                     )
                     continue
@@ -258,8 +303,12 @@ def parse_peak_file(path: str | Path) -> list[CalledPeak]:
                 end1 = _try_int(cols[2])
                 if start0 is not None and end1 is not None:
                     chrom = cols[0]
-                    start = start0 + 1 if end1 > start0 else start0
-                    end = end1
+                    if end1 <= start0:
+                        start = start0 + 1
+                        end = start0 + 1
+                    else:
+                        start = start0 + 1
+                        end = end1
                     value = _try_float(cols[4], 0.0)
                     strand = cols[5]
                     peaks.append(
@@ -329,6 +378,8 @@ def _compute_preview_distribution(
     up_distance: int,
     down_distance: int,
     binsize: int,
+    *,
+    weighted_mode: bool = False,
 ) -> FrequencyDistribution:
     dist = FrequencyDistribution(-up_distance, down_distance, binsize=binsize)
     counts = dist.counts
@@ -339,11 +390,38 @@ def _compute_preview_distribution(
         crick_entry = crick_sorted_by_chrom.get(chrom)
         if not crick_entry:
             continue
-        _, crick_mids = crick_entry
+        cricks, crick_mids = crick_entry
         if not crick_mids:
             continue
 
-        if is_unit_bin:
+        if weighted_mode:
+            if is_unit_bin:
+                for w in watsons:
+                    w_mid = w.midpoint
+                    w_val = float(w.value)
+                    lo = bisect_left(crick_mids, w_mid - up_distance)
+                    hi = bisect_right(crick_mids, w_mid + down_distance)
+                    for idx in range(lo, hi):
+                        c_val = float(cricks[idx].value)
+                        weight = w_val if w_val < c_val else c_val
+                        if weight > 0.0:
+                            d = crick_mids[idx] - w_mid
+                            counts[d] = counts.get(d, 0.0) + weight
+            else:
+                half_bin = binsize / 2.0
+                for w in watsons:
+                    w_mid = w.midpoint
+                    w_val = float(w.value)
+                    lo = bisect_left(crick_mids, w_mid - up_distance)
+                    hi = bisect_right(crick_mids, w_mid + down_distance)
+                    for idx in range(lo, hi):
+                        c_val = float(cricks[idx].value)
+                        weight = w_val if w_val < c_val else c_val
+                        if weight > 0.0:
+                            d = crick_mids[idx] - w_mid
+                            b = start + ((d - start) // binsize) * binsize + half_bin
+                            counts[b] = counts.get(b, 0.0) + weight
+        elif is_unit_bin:
             for w in watsons:
                 w_mid = w.midpoint
                 lo = bisect_left(crick_mids, w_mid - up_distance)
@@ -363,6 +441,297 @@ def _compute_preview_distribution(
                     counts[b] = counts.get(b, 0) + 1
 
     return dist
+
+
+def _pair_chrom_optimal(
+    w_c2: NDArray[np.int64],
+    w_mids: NDArray[np.int64],
+    w_vals: NDArray[np.float64],
+    c_c2: NDArray[np.int64],
+    c_mids: NDArray[np.int64],
+    c_vals: NDArray[np.float64],
+    target_mode: float,
+    up_distance: int,
+    down_distance: int,
+    unbiased_midpoint: bool,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.int64],
+]:
+    """Exact maximum-weight symmetric bipartite matching on a single chromosome.
+
+    Precondition: ``w_mids`` and ``c_mids`` are sorted non-decreasing.
+
+    Decomposes valid ``(W, C)`` edges (``-up_distance <= c_mid - w_mid <= down_distance``)
+    into disjoint connected components in a single O(N) sweep, and solves each
+    component hierarchically with strictly RC-invariant tie-breakers to:
+      1. maximize number of matched pairs,
+      2. minimize ``sum |cw_dist - target_mode|`` (L1 distance error),
+      3. maximize symmetric signal sum ``sum (w_val + c_val)``,
+      4. minimize strictly convex ``sum (cw_dist - target_mode)^2`` (L2 error;
+         breaks all L1-degenerate crossing vs non-crossing ties uniquely),
+      5. minimize strand imbalance ``sum |w_val - c_val|``,
+      6. minimize signed ``sum cw_dist`` (matching 1xN / Nx1 ``d < best_d``).
+    """
+    n_w = int(w_mids.shape[0])
+    n_c = int(c_mids.shape[0])
+
+    wc2_list = w_c2.tolist()
+    wm_list = w_mids.tolist()
+    wv_list = w_vals.tolist()
+    cc2_list = c_c2.tolist()
+    cm_list = c_mids.tolist()
+    cv_list = c_vals.tolist()
+
+    components: list[tuple[int, int, int, int]] = []
+    o_w_idx: list[int] = []
+    o_c_idx: list[int] = []
+
+    lo = 0
+    hi = 0
+    prev_c_end = 0
+    in_comp = False
+    comp_w_start = 0
+    comp_w_end = 0
+    comp_c_start = 0
+    comp_c_end = 0
+
+    for i in range(n_w):
+        w_mid = wm_list[i]
+        lo_bound = w_mid - up_distance
+        hi_bound = w_mid + down_distance
+        while lo < n_c and cm_list[lo] < lo_bound:
+            lo += 1
+        if hi < lo:
+            hi = lo
+        while hi < n_c and cm_list[hi] <= hi_bound:
+            hi += 1
+
+        if lo == hi:
+            if in_comp:
+                components.append((comp_w_start, comp_w_end, comp_c_start, comp_c_end))
+                prev_c_end = comp_c_end
+                in_comp = False
+            o_w_idx.append(i)
+        else:
+            if in_comp:
+                if lo < comp_c_end:
+                    comp_w_end = i + 1
+                    if hi > comp_c_end:
+                        comp_c_end = hi
+                else:
+                    components.append((comp_w_start, comp_w_end, comp_c_start, comp_c_end))
+                    for cj in range(comp_c_end, lo):
+                        o_c_idx.append(cj)
+                    comp_w_start = i
+                    comp_w_end = i + 1
+                    comp_c_start = lo
+                    comp_c_end = hi
+            else:
+                for cj in range(prev_c_end, lo):
+                    o_c_idx.append(cj)
+                in_comp = True
+                comp_w_start = i
+                comp_w_end = i + 1
+                comp_c_start = lo
+                comp_c_end = hi
+
+    if in_comp:
+        components.append((comp_w_start, comp_w_end, comp_c_start, comp_c_end))
+        prev_c_end = comp_c_end
+    for cj in range(prev_c_end, n_c):
+        o_c_idx.append(cj)
+
+    p_w_idx: list[int] = []
+    p_c_idx: list[int] = []
+    p_mid: list[int] = []
+    p_val: list[float] = []
+    p_dist: list[int] = []
+
+    lsa_fn: Any = None
+
+    for w_s, w_e, c_s, c_e in components:
+        n_wc = w_e - w_s
+        n_cc = c_e - c_s
+
+        if n_wc == 1 and n_cc == 1:
+            wi = w_s
+            ci = c_s
+            p_w_idx.append(wi)
+            p_c_idx.append(ci)
+            p_mid.append(_compute_pair_midpoint(wc2_list[wi] + cc2_list[ci], unbiased_midpoint))
+            p_val.append(float(wv_list[wi] + cv_list[ci]))
+            p_dist.append(cm_list[ci] - wm_list[wi])
+        elif n_wc == 1:
+            wi = w_s
+            w_mid = wm_list[wi]
+            w_val = wv_list[wi]
+            best_ci = c_s
+            best_d = cm_list[c_s] - w_mid
+            best_err = abs(float(best_d) - target_mode)
+            best_val_sum = w_val + cv_list[c_s]
+            for ci in range(c_s + 1, c_e):
+                d = cm_list[ci] - w_mid
+                err = abs(float(d) - target_mode)
+                val_sum = w_val + cv_list[ci]
+                if (
+                    err < best_err
+                    or (err == best_err and val_sum > best_val_sum)
+                    or (err == best_err and val_sum == best_val_sum and d < best_d)
+                ):
+                    best_err = err
+                    best_val_sum = val_sum
+                    best_d = d
+                    best_ci = ci
+            p_w_idx.append(wi)
+            p_c_idx.append(best_ci)
+            p_mid.append(_compute_pair_midpoint(wc2_list[wi] + cc2_list[best_ci], unbiased_midpoint))
+            p_val.append(float(best_val_sum))
+            p_dist.append(best_d)
+            for ci in range(c_s, c_e):
+                if ci != best_ci:
+                    o_c_idx.append(ci)
+        elif n_cc == 1:
+            ci = c_s
+            c_mid = cm_list[ci]
+            c_val = cv_list[ci]
+            best_wi = w_s
+            best_d = c_mid - wm_list[w_s]
+            best_err = abs(float(best_d) - target_mode)
+            best_val_sum = wv_list[w_s] + c_val
+            for wi in range(w_s + 1, w_e):
+                d = c_mid - wm_list[wi]
+                err = abs(float(d) - target_mode)
+                val_sum = wv_list[wi] + c_val
+                if (
+                    err < best_err
+                    or (err == best_err and val_sum > best_val_sum)
+                    or (err == best_err and val_sum == best_val_sum and d < best_d)
+                ):
+                    best_err = err
+                    best_val_sum = val_sum
+                    best_d = d
+                    best_wi = wi
+            p_w_idx.append(best_wi)
+            p_c_idx.append(ci)
+            p_mid.append(_compute_pair_midpoint(wc2_list[best_wi] + cc2_list[ci], unbiased_midpoint))
+            p_val.append(float(best_val_sum))
+            p_dist.append(best_d)
+            for wi in range(w_s, w_e):
+                if wi != best_wi:
+                    o_w_idx.append(wi)
+        else:
+            if lsa_fn is None:
+                from scipy.optimize import linear_sum_assignment as lsa_fn
+
+            wm = w_mids[w_s:w_e]
+            cm = c_mids[c_s:c_e]
+            wv = w_vals[w_s:w_e]
+            cv = c_vals[c_s:c_e]
+
+            d_mat = cm[None, :] - wm[:, None]
+            valid = (d_mat >= -up_distance) & (d_mat <= down_distance)
+
+            k = n_wc if n_wc < n_cc else n_cc
+            d_f = d_mat.astype(np.float64)
+            err_mat = np.abs(d_f - target_mode)
+            valid_err = err_mat[valid]
+            comp_max_err = max(1.0, float(np.max(valid_err))) if valid_err.size > 0 else 1.0
+            valid_d = d_f[valid]
+            if valid_d.size > 0:
+                d_min = float(np.min(valid_d))
+                d_span = max(1.0, float(np.max(valid_d)) - d_min)
+            else:
+                d_min = 0.0
+                d_span = 1.0
+            max_abs_val = max(
+                1.0,
+                float(np.max(np.abs(wv))) + float(np.max(np.abs(cv))),
+            )
+
+            # Hierarchical RC-invariant edge costs scaled to preserve float64 headroom:
+            #   Tier 1 (cardinality): -base_match dominates any increase in lower tiers.
+            #   Tier 2 (L1 error):    +err_mat (step >= 0.5 for integer/half-integer target).
+            #   Tier 3 (signal sum):  -w_val * val_mat (sum across k edges < 0.2 < 0.5).
+            #   Tier 4 (L2 error):    +w_l2 * l2_mat (strictly convex; uniquely breaks L1
+            #                         crossing vs non-crossing degeneracies).
+            #   Tier 5 (balance):     +w_bal * bal_mat (prefers balanced W/C signal on ties).
+            #   Tier 6 (signed d):    +w_d * d_norm (matches 1xN / Nx1 d < best_d tie-break).
+            inv_k = 1.0 / (float(k) + 1.0)
+            w_val = 0.2 * inv_k
+            w_l2 = 2e-4 * inv_k
+            w_bal = 1e-7 * inv_k
+            w_d = 1e-8 * inv_k
+            base_match = float(k) * comp_max_err + 2.0
+            forbid_cost = base_match
+
+            val_mat = (wv[:, None] + cv[None, :]) / max_abs_val
+            l2_mat = (err_mat * err_mat) / (comp_max_err * comp_max_err + 1.0)
+            bal_mat = np.abs(wv[:, None] - cv[None, :]) / max_abs_val
+            d_norm = (d_f - d_min) / d_span
+            edge_cost = (
+                -base_match
+                + err_mat
+                - w_val * val_mat
+                + w_l2 * l2_mat
+                + w_bal * bal_mat
+                + w_d * d_norm
+            )
+
+            if n_wc <= n_cc:
+                cost = np.zeros((n_wc, n_cc + n_wc), dtype=np.float64)
+                cost[:, :n_cc] = np.where(valid, edge_cost, forbid_cost)
+                row_ind, col_ind = lsa_fn(cost)
+                matched = [
+                    (int(r), int(c))
+                    for r, c in zip(row_ind.tolist(), col_ind.tolist())
+                    if c < n_cc and bool(valid[r, c])
+                ]
+            else:
+                cost = np.zeros((n_cc, n_wc + n_cc), dtype=np.float64)
+                cost[:, :n_wc] = np.where(valid.T, edge_cost.T, forbid_cost)
+                row_ind, col_ind = lsa_fn(cost)
+                matched = [
+                    (int(c), int(r))
+                    for r, c in zip(row_ind.tolist(), col_ind.tolist())
+                    if c < n_wc and bool(valid[c, r])
+                ]
+                matched.sort()
+
+            w_used = [False] * n_wc
+            c_used = [False] * n_cc
+            for li, lj in matched:
+                w_used[li] = True
+                c_used[lj] = True
+                wi = w_s + li
+                ci = c_s + lj
+                p_w_idx.append(wi)
+                p_c_idx.append(ci)
+                p_mid.append(_compute_pair_midpoint(wc2_list[wi] + cc2_list[ci], unbiased_midpoint))
+                p_val.append(float(wv_list[wi] + cv_list[ci]))
+                p_dist.append(cm_list[ci] - wm_list[wi])
+
+            for li in range(n_wc):
+                if not w_used[li]:
+                    o_w_idx.append(w_s + li)
+            for lj in range(n_cc):
+                if not c_used[lj]:
+                    o_c_idx.append(c_s + lj)
+
+    return (
+        np.asarray(p_w_idx, dtype=np.int64),
+        np.asarray(p_c_idx, dtype=np.int64),
+        np.asarray(p_mid, dtype=np.int64),
+        np.asarray(p_val, dtype=np.float64),
+        np.asarray(p_dist, dtype=np.int64),
+        np.asarray(o_w_idx, dtype=np.int64),
+        np.asarray(o_c_idx, dtype=np.int64),
+    )
 
 
 def _sort_pairs(pairs: list[PeakPair], sort_chrom: str, sort_score: str) -> None:
@@ -400,6 +769,8 @@ def pair_peaks(
     threshold: float = 0.0,
     sort_chrom: str = "asc",
     sort_score: str = "none",
+    weighted_mode: bool = False,
+    unbiased_midpoint: bool = False,
 ) -> CWPairResult:
     """Pair Watson (+) and Crick (-) peaks into unified binding-site pairs.
 
@@ -408,7 +779,7 @@ def pair_peaks(
     peaks:
         Sequence of strand-specific ``CalledPeak`` objects.
     method:
-        Pairing heuristic: ``"mode"``, ``"closest"``, or ``"largest"``.
+        Pairing heuristic: ``"mode"``, ``"closest"``, ``"largest"``, or ``"optimal"``.
     up_distance:
         Maximum upstream distance (Crick upstream of Watson, i.e. ``d >= -up_distance``).
     down_distance:
@@ -423,13 +794,20 @@ def pair_peaks(
         Natural chromosome sort order: ``"asc"``, ``"desc"``, or ``"none"``.
     sort_score:
         Pair score sort order: ``"asc"``, ``"desc"``, or ``"none"``.
+    weighted_mode:
+        When ``True``, weight candidate ``(W, C)`` pairs in the preview distance
+        histogram by ``min(w.value, c.value)`` so low-count noise cannot hijack
+        the modal spacing.
+    unbiased_midpoint:
+        When ``True``, compute pair midpoints via exact integer round-half-to-even
+        of ``(w.center2 + c.center2) / 4`` instead of floor division.
     """
     method_norm = method.lower()
     if method_norm not in VALID_PAIR_METHODS:
         if method_norm == "all":
             raise ValueError(
-                "method='all' runs all three pairing methods and is supported by "
-                "process_cwpair_file(); pass 'mode', 'closest', or 'largest' to pair_peaks()."
+                "method='all' runs all three legacy pairing methods and is supported by "
+                "process_cwpair_file(); pass 'mode', 'closest', 'largest', or 'optimal' to pair_peaks()."
             )
         raise ValueError(f"Unsupported pairing method {method!r}; expected one of {VALID_PAIR_METHODS}")
 
@@ -464,7 +842,12 @@ def pair_peaks(
         crick_sorted_by_chrom[chrom] = (cricks_sorted, crick_mids)
 
     preview_dist_obj = _compute_preview_distribution(
-        watson_by_chrom, crick_sorted_by_chrom, up_distance, down_distance, binsize
+        watson_by_chrom,
+        crick_sorted_by_chrom,
+        up_distance,
+        down_distance,
+        binsize,
+        weighted_mode=weighted_mode,
     )
     preview_mode = preview_dist_obj.mode()
 
@@ -489,6 +872,56 @@ def pair_peaks(
         if method_norm == "mode" and preview_mode is None:
             orphans.extend(watsons)
             orphans.extend(cricks)
+            continue
+
+        if method_norm == "optimal":
+            watsons_mid_sorted = sorted(
+                watsons, key=lambda w: (w.midpoint, w.start, w.end, -w.value)
+            )
+            w_c2_arr = np.asarray([_peak_center2(w) for w in watsons_mid_sorted], dtype=np.int64)
+            w_mids_arr = np.asarray([w.midpoint for w in watsons_mid_sorted], dtype=np.int64)
+            w_vals_arr = np.asarray([w.value for w in watsons_mid_sorted], dtype=np.float64)
+            c_c2_arr = np.asarray([_peak_center2(c) for c in cricks], dtype=np.int64)
+            c_mids_arr = np.asarray(crick_mids, dtype=np.int64)
+            c_vals_arr = np.asarray([c.value for c in cricks], dtype=np.float64)
+            target_f = float(preview_mode) if preview_mode is not None else 0.0
+
+            p_w_idx, p_c_idx, p_mid, p_val, p_dist, o_w_idx, o_c_idx = _pair_chrom_optimal(
+                w_c2_arr,
+                w_mids_arr,
+                w_vals_arr,
+                c_c2_arr,
+                c_mids_arr,
+                c_vals_arr,
+                target_f,
+                up_distance,
+                down_distance,
+                unbiased_midpoint,
+            )
+
+            for wi, ci, mid_val, val_sum, cw_d in zip(
+                p_w_idx.tolist(),
+                p_c_idx.tolist(),
+                p_mid.tolist(),
+                p_val.tolist(),
+                p_dist.tolist(),
+            ):
+                pairs.append(
+                    PeakPair(
+                        chrom=chrom,
+                        watson=watsons_mid_sorted[wi],
+                        crick=cricks[ci],
+                        midpoint=int(mid_val),
+                        value=float(val_sum),
+                        cw_distance=int(cw_d),
+                    )
+                )
+                final_dist_obj.add(int(cw_d))
+
+            for wi in o_w_idx.tolist():
+                orphans.append(watsons_mid_sorted[wi])
+            for ci in o_c_idx.tolist():
+                orphans.append(cricks[ci])
             continue
 
         # Sort Watson peaks by descending value so strongest peaks match first.
@@ -537,7 +970,9 @@ def pair_peaks(
                     c = cricks[best_idx]
                     parent[best_idx] = find_next(best_idx + 1)
                     cw_dist = int(crick_mids[best_idx] - w_mid)
-                    pair_mid = (w.start + w.end + c.start + c.end) // 4
+                    pair_mid = _compute_pair_midpoint(
+                        _peak_center2(w) + _peak_center2(c), unbiased_midpoint
+                    )
                     pairs.append(
                         PeakPair(
                             chrom=chrom,
@@ -592,7 +1027,9 @@ def pair_peaks(
                     c = cricks[best_idx]
                     parent[best_idx] = find_next(best_idx + 1)
                     cw_dist = int(crick_mids[best_idx] - w_mid)
-                    pair_mid = (w.start + w.end + c.start + c.end) // 4
+                    pair_mid = _compute_pair_midpoint(
+                        _peak_center2(w) + _peak_center2(c), unbiased_midpoint
+                    )
                     pairs.append(
                         PeakPair(
                             chrom=chrom,
@@ -640,7 +1077,9 @@ def pair_peaks(
                     c = cricks[best_idx]
                     parent[best_idx] = find_next(best_idx + 1)
                     cw_dist = int(crick_mids[best_idx] - w_mid)
-                    pair_mid = (w.start + w.end + c.start + c.end) // 4
+                    pair_mid = _compute_pair_midpoint(
+                        _peak_center2(w) + _peak_center2(c), unbiased_midpoint
+                    )
                     pairs.append(
                         PeakPair(
                             chrom=chrom,
@@ -690,19 +1129,24 @@ def _write_summary(
     output_path: Path,
     fmt: str,
     gzip_output: bool,
+    *,
+    strict_gff3: bool = False,
 ) -> None:
     fmt_norm = fmt.lower()
     with _open_text_write(output_path, gzip_output) as fh:
         writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
         if fmt_norm in ("gff", "gff3"):
+            if strict_gff3:
+                fh.write("##gff-version 3\n")
             for pair in pairs:
+                end_coord = pair.midpoint if strict_gff3 else pair.midpoint + 1
                 writer.writerow(
                     [
                         pair.chrom,
                         "cwpair",
                         ".",
                         pair.midpoint,
-                        pair.midpoint + 1,
+                        end_coord,
                         pair.value,
                         ".",
                         ".",
@@ -972,7 +1416,7 @@ def _write_all_methods_combined_plot_data(
     from matplotlib import pyplot as plt
 
     ext = plot_format.lower().lstrip(".")
-    colors = {"mode": "#1f77b4", "closest": "#d62728", "largest": "#2ca02c"}
+    colors = {"mode": "#1f77b4", "closest": "#d62728", "largest": "#2ca02c", "optimal": "#9467bd"}
 
     fig, ax = plt.subplots(figsize=(7.5, 4.5))
     try:
@@ -1082,7 +1526,9 @@ def write_cwpair_statistics(stats_list: Sequence[dict]) -> None:
 ChromPeakColumns = tuple[
     NDArray[np.int64],
     NDArray[np.int64],
+    NDArray[np.int64],
     NDArray[np.float64],
+    NDArray[np.int64],
     NDArray[np.int64],
     NDArray[np.int64],
     NDArray[np.float64],
@@ -1091,7 +1537,9 @@ ChromPeakColumns = tuple[
 _PreparedChrom = tuple[
     NDArray[np.int64],
     NDArray[np.int64],
+    NDArray[np.int64],
     NDArray[np.float64],
+    NDArray[np.int64],
     NDArray[np.int64],
     NDArray[np.int64],
     NDArray[np.int64],
@@ -1121,21 +1569,25 @@ def _load_compact_peak_columns(
     """Parse 9-col GFF3, 6-col BED, or 5-col TXT directly into compact columns.
 
     Retains only Watson (``+``) and Crick (``-``) peaks as per-chromosome
-    ``(w_starts, w_ends, w_vals, c_starts, c_ends, c_vals)`` NumPy arrays
-    (24 bytes/peak vs ~220 bytes for boxed ``CalledPeak`` objects), preserving
-    headerless row 1 and skipping blank/comment/header lines identically to
-    :func:`parse_peak_file`.
+    ``(w_starts, w_ends, w_c2, w_vals, c_starts, c_ends, c_c2, c_vals)`` NumPy
+    arrays (32 bytes/peak vs ~220 bytes for boxed ``CalledPeak`` objects),
+    preserving optional GFF3 ``index=`` summit coordinates, headerless row 1,
+    and 0-length BED coordinates identically to :func:`parse_peak_file`.
     """
     file_path = Path(path)
-    raw_store: dict[str, tuple[array, array, array, array, array, array]] = {}
+    raw_store: dict[
+        str, tuple[array, array, array, array, array, array, array, array]
+    ] = {}
     chrom_order: list[str] = []
 
     last_chrom: str | None = None
     ws_app: Any = None
     we_app: Any = None
+    wc2_app: Any = None
     wv_app: Any = None
     cs_app: Any = None
     ce_app: Any = None
+    cc2_app: Any = None
     cv_app: Any = None
 
     with _open_text_read(file_path) as fh:
@@ -1161,6 +1613,7 @@ def _load_compact_peak_columns(
             strand = ""
             start = 0
             end = 0
+            c2 = 0
             val_str = ""
             matched = False
 
@@ -1175,6 +1628,8 @@ def _load_compact_peak_columns(
                     chrom = cols[0]
                     strand = cols[6]
                     val_str = cols[5]
+                    parsed_idx = _parse_gff_index_fast(cols[8])
+                    c2 = 2 * parsed_idx if parsed_idx is not None else (start + end)
                     matched = True
 
             # 2) 5-column (or 6-column with stddev) TXT: chrom, strand, start, end, value[, stddev]
@@ -1188,6 +1643,7 @@ def _load_compact_peak_columns(
                     chrom = cols[0]
                     strand = cols[1]
                     val_str = cols[4]
+                    c2 = start + end
                     matched = True
 
             # 3) 6-column BED: chrom, start(0-based), end(1-based), name, score, strand
@@ -1199,10 +1655,15 @@ def _load_compact_peak_columns(
                     pass
                 else:
                     chrom = cols[0]
-                    start = start0 + 1 if end1 > start0 else start0
-                    end = end1
+                    if end1 <= start0:
+                        start = start0 + 1
+                        end = start0 + 1
+                    else:
+                        start = start0 + 1
+                        end = end1
                     val_str = cols[4]
                     strand = cols[5]
+                    c2 = start + end
                     matched = True
 
             if not matched or (strand != "+" and strand != "-"):
@@ -1222,7 +1683,9 @@ def _load_compact_peak_columns(
                     entry = (
                         array("q"),
                         array("q"),
+                        array("q"),
                         array("d"),
+                        array("q"),
                         array("q"),
                         array("q"),
                         array("d"),
@@ -1231,30 +1694,36 @@ def _load_compact_peak_columns(
                     chrom_order.append(chrom)
                 ws_app = entry[0].append
                 we_app = entry[1].append
-                wv_app = entry[2].append
-                cs_app = entry[3].append
-                ce_app = entry[4].append
-                cv_app = entry[5].append
+                wc2_app = entry[2].append
+                wv_app = entry[3].append
+                cs_app = entry[4].append
+                ce_app = entry[5].append
+                cc2_app = entry[6].append
+                cv_app = entry[7].append
                 last_chrom = chrom
 
             if strand == "+":
                 ws_app(start)
                 we_app(end)
+                wc2_app(c2)
                 wv_app(val)
             else:
                 cs_app(start)
                 ce_app(end)
+                cc2_app(c2)
                 cv_app(val)
 
     chrom_columns: dict[str, ChromPeakColumns] = {}
     for chrom in chrom_order:
-        ws, we, wv, cs, ce, cv = raw_store.pop(chrom)
+        ws, we, wc2, wv, cs, ce, cc2, cv = raw_store.pop(chrom)
         chrom_columns[chrom] = (
             _array_to_i64(ws),
             _array_to_i64(we),
+            _array_to_i64(wc2),
             _array_to_f64(wv),
             _array_to_i64(cs),
             _array_to_i64(ce),
+            _array_to_i64(cc2),
             _array_to_f64(cv),
         )
 
@@ -1264,7 +1733,7 @@ def _load_compact_peak_columns(
 def _compute_perc95_compact(chrom_columns: dict[str, ChromPeakColumns]) -> float:
     """Compute global 95th-percentile score matching :func:`compute_perc95`."""
     parts: list[NDArray[np.float64]] = []
-    for _, _, w_vals, _, _, c_vals in chrom_columns.values():
+    for _, _, _, w_vals, _, _, _, c_vals in chrom_columns.values():
         if w_vals.size > 0:
             parts.append(w_vals)
         if c_vals.size > 0:
@@ -1293,21 +1762,23 @@ def _filter_compact_columns(
     kept_order: list[str] = []
 
     for chrom in chrom_order:
-        w_s, w_e, w_v, c_s, c_e, c_v = chrom_columns[chrom]
+        w_s, w_e, w_c2, w_v, c_s, c_e, c_c2, c_v = chrom_columns[chrom]
         if w_v.size > 0:
             w_mask = w_v > cutoff
             if not bool(w_mask.all()):
                 w_s = w_s[w_mask]
                 w_e = w_e[w_mask]
+                w_c2 = w_c2[w_mask]
                 w_v = w_v[w_mask]
         if c_v.size > 0:
             c_mask = c_v > cutoff
             if not bool(c_mask.all()):
                 c_s = c_s[c_mask]
                 c_e = c_e[c_mask]
+                c_c2 = c_c2[c_mask]
                 c_v = c_v[c_mask]
         if w_v.size > 0 or c_v.size > 0:
-            filtered[chrom] = (w_s, w_e, w_v, c_s, c_e, c_v)
+            filtered[chrom] = (w_s, w_e, w_c2, w_v, c_s, c_e, c_c2, c_v)
             kept_order.append(chrom)
 
     return filtered, kept_order
@@ -1350,19 +1821,60 @@ def _accumulate_preview_hist_numpy(
         counts += np.bincount(bins, minlength=n_bins)
 
 
-def _pair_chrom_fallback(
-    w_starts: NDArray[np.int64],
-    w_ends: NDArray[np.int64],
+def _accumulate_preview_hist_weighted_numpy(
     w_mids: NDArray[np.int64],
     w_vals: NDArray[np.float64],
-    c_starts: NDArray[np.int64],
-    c_ends: NDArray[np.int64],
+    c_mids: NDArray[np.int64],
+    c_vals: NDArray[np.float64],
+    up_distance: int,
+    down_distance: int,
+    binsize: int,
+    weights: NDArray[np.float64],
+) -> None:
+    """Pure-NumPy vectorized signal-weighted preview histogram accumulator."""
+    if w_mids.size == 0 or c_mids.size == 0:
+        return
+    start = -up_distance
+    lo_arr = np.searchsorted(c_mids, w_mids - up_distance, side="left")
+    hi_arr = np.searchsorted(c_mids, w_mids + down_distance, side="right")
+    spans = hi_arr - lo_arr
+    active = np.flatnonzero(spans > 0)
+    if active.size == 0:
+        return
+
+    chunk_size = 65_536
+    n_bins = weights.size
+    for pos in range(0, active.size, chunk_size):
+        idx = active[pos : pos + chunk_size]
+        los = lo_arr[idx]
+        sp = spans[idx]
+        total = int(sp.sum())
+        if total == 0:
+            continue
+        w_rep = np.repeat(w_mids[idx], sp)
+        wv_rep = np.repeat(w_vals[idx], sp)
+        offsets = np.arange(total, dtype=np.int64)
+        starts_cum = np.repeat(np.cumsum(sp) - sp, sp)
+        c_idx = np.repeat(los, sp) + (offsets - starts_cum)
+        dists = c_mids[c_idx] - w_rep
+        pair_w = np.minimum(wv_rep, c_vals[c_idx])
+        pair_w = np.maximum(pair_w, 0.0)
+        bins = (dists - start) if binsize == 1 else ((dists - start) // binsize)
+        weights += np.bincount(bins, weights=pair_w, minlength=n_bins)
+
+
+def _pair_chrom_fallback(
+    w_c2: NDArray[np.int64],
+    w_mids: NDArray[np.int64],
+    w_vals: NDArray[np.float64],
+    c_c2: NDArray[np.int64],
     c_mids: NDArray[np.int64],
     c_vals: NDArray[np.float64],
     method_id: int,
     target_mode: float,
     up_distance: int,
     down_distance: int,
+    unbiased_midpoint: bool,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.int64],
@@ -1376,12 +1888,10 @@ def _pair_chrom_fallback(
     n_w = int(w_mids.shape[0])
     n_c = int(c_mids.shape[0])
 
-    ws_list = w_starts.tolist()
-    we_list = w_ends.tolist()
+    wc2_list = w_c2.tolist()
     wm_list = w_mids.tolist()
     wv_list = w_vals.tolist()
-    cs_list = c_starts.tolist()
-    ce_list = c_ends.tolist()
+    cc2_list = c_c2.tolist()
     cm_list = c_mids.tolist()
     cv_list = c_vals.tolist()
 
@@ -1429,7 +1939,7 @@ def _pair_chrom_fallback(
                 parent[best_idx] = find_next(best_idx + 1)
                 p_w_idx.append(i)
                 p_c_idx.append(best_idx)
-                p_mid.append((ws_list[i] + we_list[i] + cs_list[best_idx] + ce_list[best_idx]) // 4)
+                p_mid.append(_compute_pair_midpoint(wc2_list[i] + cc2_list[best_idx], unbiased_midpoint))
                 p_val.append(float(wv_list[i] + cv_list[best_idx]))
                 p_dist.append(cm_list[best_idx] - w_mid)
             else:
@@ -1470,7 +1980,7 @@ def _pair_chrom_fallback(
                 parent[best_idx] = find_next(best_idx + 1)
                 p_w_idx.append(i)
                 p_c_idx.append(best_idx)
-                p_mid.append((ws_list[i] + we_list[i] + cs_list[best_idx] + ce_list[best_idx]) // 4)
+                p_mid.append(_compute_pair_midpoint(wc2_list[i] + cc2_list[best_idx], unbiased_midpoint))
                 p_val.append(float(wv_list[i] + cv_list[best_idx]))
                 p_dist.append(cm_list[best_idx] - w_mid)
             else:
@@ -1511,7 +2021,7 @@ def _pair_chrom_fallback(
                 parent[best_idx] = find_next(best_idx + 1)
                 p_w_idx.append(i)
                 p_c_idx.append(best_idx)
-                p_mid.append((ws_list[i] + we_list[i] + cs_list[best_idx] + ce_list[best_idx]) // 4)
+                p_mid.append(_compute_pair_midpoint(wc2_list[i] + cc2_list[best_idx], unbiased_midpoint))
                 p_val.append(float(wv_list[i] + cv_list[best_idx]))
                 p_dist.append(cm_list[best_idx] - w_mid)
             else:
@@ -1604,19 +2114,59 @@ if _HAS_NUMBA:
                     counts[(d - start) // binsize] += 1
 
     @njit(cache=True)
-    def _pair_chrom_numba(
-        w_starts: NDArray[np.int64],
-        w_ends: NDArray[np.int64],
+    def _accumulate_preview_hist_weighted_numba(
         w_mids: NDArray[np.int64],
         w_vals: NDArray[np.float64],
-        c_starts: NDArray[np.int64],
-        c_ends: NDArray[np.int64],
+        c_mids: NDArray[np.int64],
+        c_vals: NDArray[np.float64],
+        up_distance: int,
+        down_distance: int,
+        binsize: int,
+        weights: NDArray[np.float64],
+    ) -> None:
+        n_w = w_mids.shape[0]
+        n_c = c_mids.shape[0]
+        if n_w == 0 or n_c == 0:
+            return
+        start = -up_distance
+        if binsize == 1:
+            for i in range(n_w):
+                w_mid = w_mids[i]
+                wv = w_vals[i]
+                lo = _bisect_left_i64(c_mids, w_mid - up_distance)
+                hi = _bisect_right_i64(c_mids, w_mid + down_distance)
+                for j in range(lo, hi):
+                    cv = c_vals[j]
+                    w = wv if wv < cv else cv
+                    if w > 0.0:
+                        d = c_mids[j] - w_mid
+                        weights[d - start] += w
+        else:
+            for i in range(n_w):
+                w_mid = w_mids[i]
+                wv = w_vals[i]
+                lo = _bisect_left_i64(c_mids, w_mid - up_distance)
+                hi = _bisect_right_i64(c_mids, w_mid + down_distance)
+                for j in range(lo, hi):
+                    cv = c_vals[j]
+                    w = wv if wv < cv else cv
+                    if w > 0.0:
+                        d = c_mids[j] - w_mid
+                        weights[(d - start) // binsize] += w
+
+    @njit(cache=True)
+    def _pair_chrom_numba(
+        w_c2: NDArray[np.int64],
+        w_mids: NDArray[np.int64],
+        w_vals: NDArray[np.float64],
+        c_c2: NDArray[np.int64],
         c_mids: NDArray[np.int64],
         c_vals: NDArray[np.float64],
         method_id: int,
         target_mode: float,
         up_distance: int,
         down_distance: int,
+        unbiased_midpoint: bool,
     ) -> tuple[
         NDArray[np.int64],
         NDArray[np.int64],
@@ -1665,9 +2215,13 @@ if _HAS_NUMBA:
                     parent[best_idx] = _find_next_numba(parent, best_idx + 1)
                     p_w_idx[n_pairs] = i
                     p_c_idx[n_pairs] = best_idx
-                    p_mid[n_pairs] = (
-                        w_starts[i] + w_ends[i] + c_starts[best_idx] + c_ends[best_idx]
-                    ) // 4
+                    sum_c2 = w_c2[i] + c_c2[best_idx]
+                    q = sum_c2 // 4
+                    if unbiased_midpoint:
+                        r = sum_c2 - 4 * q
+                        if r > 2 or (r == 2 and (q & 1) == 1):
+                            q += 1
+                    p_mid[n_pairs] = q
                     p_val[n_pairs] = w_vals[i] + c_vals[best_idx]
                     p_dist[n_pairs] = c_mids[best_idx] - w_mid
                     n_pairs += 1
@@ -1711,9 +2265,13 @@ if _HAS_NUMBA:
                     parent[best_idx] = _find_next_numba(parent, best_idx + 1)
                     p_w_idx[n_pairs] = i
                     p_c_idx[n_pairs] = best_idx
-                    p_mid[n_pairs] = (
-                        w_starts[i] + w_ends[i] + c_starts[best_idx] + c_ends[best_idx]
-                    ) // 4
+                    sum_c2 = w_c2[i] + c_c2[best_idx]
+                    q = sum_c2 // 4
+                    if unbiased_midpoint:
+                        r = sum_c2 - 4 * q
+                        if r > 2 or (r == 2 and (q & 1) == 1):
+                            q += 1
+                    p_mid[n_pairs] = q
                     p_val[n_pairs] = w_vals[i] + c_vals[best_idx]
                     p_dist[n_pairs] = c_mids[best_idx] - w_mid
                     n_pairs += 1
@@ -1757,9 +2315,13 @@ if _HAS_NUMBA:
                     parent[best_idx] = _find_next_numba(parent, best_idx + 1)
                     p_w_idx[n_pairs] = i
                     p_c_idx[n_pairs] = best_idx
-                    p_mid[n_pairs] = (
-                        w_starts[i] + w_ends[i] + c_starts[best_idx] + c_ends[best_idx]
-                    ) // 4
+                    sum_c2 = w_c2[i] + c_c2[best_idx]
+                    q = sum_c2 // 4
+                    if unbiased_midpoint:
+                        r = sum_c2 - 4 * q
+                        if r > 2 or (r == 2 and (q & 1) == 1):
+                            q += 1
+                    p_mid[n_pairs] = q
                     p_val[n_pairs] = w_vals[i] + c_vals[best_idx]
                     p_dist[n_pairs] = c_mids[best_idx] - w_mid
                     n_pairs += 1
@@ -1785,6 +2347,25 @@ if _HAS_NUMBA:
             o_w_idx[:n_o_w],
             o_c_idx[:n_o_c],
         )
+
+
+def _hist_weights_to_dict_and_mode(
+    weights: NDArray[np.float64],
+    start: int,
+    binsize: int,
+) -> tuple[dict[float, float], int | float | None]:
+    nz = np.flatnonzero(weights > 0.0)
+    if nz.size == 0:
+        return {}, None
+    best_idx = int(np.argmax(weights))
+    if binsize == 1:
+        dist: dict[float, float] = {int(start + int(i)): float(weights[i]) for i in nz}
+        mode_val: int | float | None = int(start + best_idx)
+    else:
+        half_bin = binsize / 2.0
+        dist = {float(start + int(i) * binsize + half_bin): float(weights[i]) for i in nz}
+        mode_val = float(start + best_idx * binsize + half_bin)
+    return dist, mode_val
 
 
 def _hist_counts_to_dict_and_mode(
@@ -1817,6 +2398,8 @@ def _write_summary_chrom_rows(
     pair_val: NDArray[np.float64],
     cw_dist: NDArray[np.int64],
     is_gff: bool,
+    *,
+    strict_gff3: bool = False,
 ) -> None:
     n = int(pair_mid.size)
     if n == 0:
@@ -1829,8 +2412,12 @@ def _write_summary_chrom_rows(
             vals = pair_val[s:e].tolist()
             dists = cw_dist[s:e].tolist()
             if is_gff:
-                for m, v, d in zip(mids, vals, dists):
-                    writer.writerow([chrom, "cwpair", ".", m, m + 1, v, ".", ".", f"cw_distance={d}"])
+                if strict_gff3:
+                    for m, v, d in zip(mids, vals, dists):
+                        writer.writerow([chrom, "cwpair", ".", m, m, v, ".", ".", f"cw_distance={d}"])
+                else:
+                    for m, v, d in zip(mids, vals, dists):
+                        writer.writerow([chrom, "cwpair", ".", m, m + 1, v, ".", ".", f"cw_distance={d}"])
             else:
                 for m, v, d in zip(mids, vals, dists):
                     writer.writerow([chrom, m, m + 1, v, d])
@@ -1838,17 +2425,30 @@ def _write_summary_chrom_rows(
 
     if is_gff:
         prefix = f"{chrom}\tcwpair\t.\t"
-        for s in range(0, n, _WRITE_CHUNK_SIZE):
-            e = min(s + _WRITE_CHUNK_SIZE, n)
-            mids = pair_mid[s:e].tolist()
-            vals = pair_val[s:e].tolist()
-            dists = cw_dist[s:e].tolist()
-            fh.write(
-                "".join(
-                    f"{prefix}{m}\t{m + 1}\t{v}\t.\t.\tcw_distance={d}\n"
-                    for m, v, d in zip(mids, vals, dists)
+        if strict_gff3:
+            for s in range(0, n, _WRITE_CHUNK_SIZE):
+                e = min(s + _WRITE_CHUNK_SIZE, n)
+                mids = pair_mid[s:e].tolist()
+                vals = pair_val[s:e].tolist()
+                dists = cw_dist[s:e].tolist()
+                fh.write(
+                    "".join(
+                        f"{prefix}{m}\t{m}\t{v}\t.\t.\tcw_distance={d}\n"
+                        for m, v, d in zip(mids, vals, dists)
+                    )
                 )
-            )
+        else:
+            for s in range(0, n, _WRITE_CHUNK_SIZE):
+                e = min(s + _WRITE_CHUNK_SIZE, n)
+                mids = pair_mid[s:e].tolist()
+                vals = pair_val[s:e].tolist()
+                dists = cw_dist[s:e].tolist()
+                fh.write(
+                    "".join(
+                        f"{prefix}{m}\t{m + 1}\t{v}\t.\t.\tcw_distance={d}\n"
+                        for m, v, d in zip(mids, vals, dists)
+                    )
+                )
     else:
         prefix = f"{chrom}\t"
         for s in range(0, n, _WRITE_CHUNK_SIZE):
@@ -1978,6 +2578,8 @@ def _write_summary_and_details_sorted_global(
     pair_val: NDArray[np.float64],
     cw_dist: NDArray[np.int64],
     order: NDArray[np.intp],
+    *,
+    strict_gff3: bool = False,
 ) -> None:
     n = int(order.size)
     any_quote = any(_needs_csv_quoting(ch) for ch in chrom_names)
@@ -1986,7 +2588,10 @@ def _write_summary_and_details_sorted_global(
         _open_text_write(summary_path, gzip_output) as s_fh,
         _open_text_write(detail_path, gzip_output) as d_fh,
     ):
-        if not is_gff:
+        if is_gff:
+            if strict_gff3:
+                s_fh.write("##gff-version 3\n")
+        else:
             s_fh.write("chrom\tmidpoint\tmidpoint+1\tc-w reads sum\tc-w distance (bp)\n")
         d_fh.write(
             "chrom\tstart\tend\tvalue\tstrand\tchrom\tstart\tend\tvalue\tstrand\t"
@@ -2014,7 +2619,10 @@ def _write_summary_and_details_sorted_global(
                 ):
                     ch = chrom_names[cid]
                     if is_gff:
-                        s_writer.writerow([ch, "cwpair", ".", m, m + 1, v, ".", ".", f"cw_distance={d}"])
+                        end_coord = m if strict_gff3 else m + 1
+                        s_writer.writerow(
+                            [ch, "cwpair", ".", m, end_coord, v, ".", ".", f"cw_distance={d}"]
+                        )
                     else:
                         s_writer.writerow([ch, m, m + 1, v, d])
                     d_writer.writerow([ch, ws, we, wv, "+", ch, cs, ce, cv, "-", m, v, d])
@@ -2034,12 +2642,20 @@ def _write_summary_and_details_sorted_global(
             d_l = cw_dist[idx].tolist()
 
             if is_gff:
-                s_fh.write(
-                    "".join(
-                        f"{chrom_names[cid]}\tcwpair\t.\t{m}\t{m + 1}\t{v}\t.\t.\tcw_distance={d}\n"
-                        for cid, m, v, d in zip(cids, m_l, v_l, d_l)
+                if strict_gff3:
+                    s_fh.write(
+                        "".join(
+                            f"{chrom_names[cid]}\tcwpair\t.\t{m}\t{m}\t{v}\t.\t.\tcw_distance={d}\n"
+                            for cid, m, v, d in zip(cids, m_l, v_l, d_l)
+                        )
                     )
-                )
+                else:
+                    s_fh.write(
+                        "".join(
+                            f"{chrom_names[cid]}\tcwpair\t.\t{m}\t{m + 1}\t{v}\t.\t.\tcw_distance={d}\n"
+                            for cid, m, v, d in zip(cids, m_l, v_l, d_l)
+                        )
+                    )
             else:
                 s_fh.write(
                     "".join(
@@ -2074,6 +2690,9 @@ def _process_cwpair_file_low_memory(
     sort_score_norm: str,
     gzip_output: bool,
     generate_plots: bool,
+    strict_gff3: bool = False,
+    weighted_mode: bool = False,
+    unbiased_midpoint: bool = False,
 ) -> list[dict]:
     stem = _clean_stem(in_path)
     attrs = f"{_filter_tag(threshold)}u{up_distance}d{down_distance}b{binsize}"
@@ -2091,18 +2710,19 @@ def _process_cwpair_file_low_memory(
     # Pre-sort Crick arrays once per chromosome by (midpoint, start, end, -value).
     prepared: dict[str, _PreparedChrom] = {}
     for chrom in chrom_order:
-        w_s, w_e, w_v, c_s, c_e, c_v = chrom_cols.pop(chrom)
+        w_s, w_e, w_c2, w_v, c_s, c_e, c_c2, c_v = chrom_cols.pop(chrom)
         if c_s.size > 0:
-            c_m = (c_s + c_e) // 2
+            c_m = c_c2 // 2
             if c_s.size > 1:
                 c_ord = np.lexsort((-c_v, c_e, c_s, c_m))
                 c_s = np.ascontiguousarray(c_s[c_ord])
                 c_e = np.ascontiguousarray(c_e[c_ord])
+                c_c2 = np.ascontiguousarray(c_c2[c_ord])
                 c_m = np.ascontiguousarray(c_m[c_ord])
                 c_v = np.ascontiguousarray(c_v[c_ord])
         else:
             c_m = np.empty(0, dtype=np.int64)
-        prepared[chrom] = (w_s, w_e, w_v, c_s, c_e, c_m, c_v)
+        prepared[chrom] = (w_s, w_e, w_c2, w_v, c_s, c_e, c_c2, c_m, c_v)
     del chrom_cols
 
     # Compute global preview distance histogram & mode once across all chromosomes.
@@ -2111,29 +2731,58 @@ def _process_cwpair_file_low_memory(
     use_dense_hist = n_bins <= _MAX_DENSE_HIST_BINS
 
     if use_dense_hist:
-        preview_counts = np.zeros(n_bins, dtype=np.int64)
-        hist_fn = _accumulate_preview_hist_numba if _HAS_NUMBA else _accumulate_preview_hist_numpy
-        for chrom in chrom_order:
-            w_s, w_e, _, _, _, c_m, _ = prepared[chrom]
-            if w_s.size > 0 and c_m.size > 0:
-                w_m = (w_s + w_e) // 2
-                hist_fn(w_m, c_m, up_distance, down_distance, binsize, preview_counts)
-        preview_dist, preview_mode = _hist_counts_to_dict_and_mode(
-            preview_counts, hist_start, binsize
-        )
-        del preview_counts
+        if weighted_mode:
+            preview_weights = np.zeros(n_bins, dtype=np.float64)
+            w_hist_fn = (
+                _accumulate_preview_hist_weighted_numba
+                if _HAS_NUMBA
+                else _accumulate_preview_hist_weighted_numpy
+            )
+            for chrom in chrom_order:
+                _, _, w_c2, w_v, _, _, _, c_m, c_v = prepared[chrom]
+                if w_c2.size > 0 and c_m.size > 0:
+                    w_m = w_c2 // 2
+                    w_hist_fn(w_m, w_v, c_m, c_v, up_distance, down_distance, binsize, preview_weights)
+            preview_dist, preview_mode = _hist_weights_to_dict_and_mode(
+                preview_weights, hist_start, binsize
+            )
+            del preview_weights
+        else:
+            preview_counts = np.zeros(n_bins, dtype=np.int64)
+            hist_fn = _accumulate_preview_hist_numba if _HAS_NUMBA else _accumulate_preview_hist_numpy
+            for chrom in chrom_order:
+                _, _, w_c2, _, _, _, _, c_m, _ = prepared[chrom]
+                if w_c2.size > 0 and c_m.size > 0:
+                    w_m = w_c2 // 2
+                    hist_fn(w_m, c_m, up_distance, down_distance, binsize, preview_counts)
+            preview_dist, preview_mode = _hist_counts_to_dict_and_mode(
+                preview_counts, hist_start, binsize
+            )
+            del preview_counts
     else:
         preview_dist_obj = FrequencyDistribution(-up_distance, down_distance, binsize=binsize)
         for chrom in chrom_order:
-            w_s, w_e, _, _, _, c_m, _ = prepared[chrom]
-            if w_s.size > 0 and c_m.size > 0:
-                w_m_list = ((w_s + w_e) // 2).tolist()
+            _, _, w_c2, w_v, _, _, _, c_m, c_v = prepared[chrom]
+            if w_c2.size > 0 and c_m.size > 0:
+                w_m_list = (w_c2 // 2).tolist()
                 c_m_list = c_m.tolist()
-                for wm in w_m_list:
-                    lo = bisect_left(c_m_list, wm - up_distance)
-                    hi = bisect_right(c_m_list, wm + down_distance)
-                    for j in range(lo, hi):
-                        preview_dist_obj.add(c_m_list[j] - wm)
+                if weighted_mode:
+                    w_v_list = w_v.tolist()
+                    c_v_list = c_v.tolist()
+                    for wm, wv in zip(w_m_list, w_v_list):
+                        lo = bisect_left(c_m_list, wm - up_distance)
+                        hi = bisect_right(c_m_list, wm + down_distance)
+                        for j in range(lo, hi):
+                            cv = c_v_list[j]
+                            w = wv if wv < cv else cv
+                            if w > 0.0:
+                                preview_dist_obj.add(c_m_list[j] - wm, w)
+                else:
+                    for wm in w_m_list:
+                        lo = bisect_left(c_m_list, wm - up_distance)
+                        hi = bisect_right(c_m_list, wm + down_distance)
+                        for j in range(lo, hi):
+                            preview_dist_obj.add(c_m_list[j] - wm)
         preview_dist = preview_dist_obj.to_dict()
         preview_mode = preview_dist_obj.mode()
 
@@ -2212,7 +2861,10 @@ def _process_cwpair_file_low_memory(
             if stream_pairs:
                 s_fh = stack.enter_context(_open_text_write(summary_path, gzip_output))
                 d_fh = stack.enter_context(_open_text_write(detail_path, gzip_output))
-                if not is_gff:
+                if is_gff:
+                    if strict_gff3:
+                        s_fh.write("##gff-version 3\n")
+                else:
                     s_fh.write(
                         "chrom\tmidpoint\tmidpoint+1\tc-w reads sum\tc-w distance (bp)\n"
                     )
@@ -2226,7 +2878,7 @@ def _process_cwpair_file_low_memory(
                 o_fh.write("chrom\tstrand\tstart\tend\tvalue\n")
 
             for chrom_id_idx, chrom in enumerate(pair_chrom_order):
-                w_s, w_e, w_v, c_s, c_e, c_m, c_v = (
+                w_s, w_e, w_c2, w_v, c_s, c_e, c_c2, c_m, c_v = (
                     prepared.pop(chrom) if release_chroms else prepared[chrom]
                 )
 
@@ -2249,30 +2901,56 @@ def _process_cwpair_file_low_memory(
                     o_ic[: w_s.size] = 0
                     o_ic[w_s.size :] = 1
                 else:
-                    w_m = (w_s + w_e) // 2
-                    if w_s.size > 1:
-                        w_ord = np.lexsort((w_e, w_s, w_m, -w_v))
-                        ws = np.ascontiguousarray(w_s[w_ord])
-                        we = np.ascontiguousarray(w_e[w_ord])
-                        wm = np.ascontiguousarray(w_m[w_ord])
-                        wv = np.ascontiguousarray(w_v[w_ord])
-                    else:
-                        ws, we, wm, wv = w_s, w_e, w_m, w_v
+                    w_m = w_c2 // 2
+                    if m == "optimal":
+                        if w_s.size > 1:
+                            w_ord = np.lexsort((-w_v, w_e, w_s, w_m))
+                            ws = np.ascontiguousarray(w_s[w_ord])
+                            we = np.ascontiguousarray(w_e[w_ord])
+                            wc2 = np.ascontiguousarray(w_c2[w_ord])
+                            wm = np.ascontiguousarray(w_m[w_ord])
+                            wv = np.ascontiguousarray(w_v[w_ord])
+                        else:
+                            ws, we, wc2, wm, wv = w_s, w_e, w_c2, w_m, w_v
 
-                    p_w_idx, p_c_idx, p_mid, p_val, p_dist, o_w_idx, o_c_idx = pair_fn(
-                        ws,
-                        we,
-                        wm,
-                        wv,
-                        c_s,
-                        c_e,
-                        c_m,
-                        c_v,
-                        method_id,
-                        target_mode_f64,
-                        up_distance,
-                        down_distance,
-                    )
+                        p_w_idx, p_c_idx, p_mid, p_val, p_dist, o_w_idx, o_c_idx = (
+                            _pair_chrom_optimal(
+                                wc2,
+                                wm,
+                                wv,
+                                c_c2,
+                                c_m,
+                                c_v,
+                                target_mode_f64,
+                                up_distance,
+                                down_distance,
+                                unbiased_midpoint,
+                            )
+                        )
+                    else:
+                        if w_s.size > 1:
+                            w_ord = np.lexsort((w_e, w_s, w_m, -w_v))
+                            ws = np.ascontiguousarray(w_s[w_ord])
+                            we = np.ascontiguousarray(w_e[w_ord])
+                            wc2 = np.ascontiguousarray(w_c2[w_ord])
+                            wm = np.ascontiguousarray(w_m[w_ord])
+                            wv = np.ascontiguousarray(w_v[w_ord])
+                        else:
+                            ws, we, wc2, wm, wv = w_s, w_e, w_c2, w_m, w_v
+
+                        p_w_idx, p_c_idx, p_mid, p_val, p_dist, o_w_idx, o_c_idx = pair_fn(
+                            wc2,
+                            wm,
+                            wv,
+                            c_c2,
+                            c_m,
+                            c_v,
+                            method_id,
+                            target_mode_f64,
+                            up_distance,
+                            down_distance,
+                            unbiased_midpoint,
+                        )
 
                     n_p = int(p_mid.size)
                     if n_p > 0:
@@ -2310,7 +2988,15 @@ def _process_cwpair_file_low_memory(
 
                         if stream_pairs:
                             assert s_fh is not None and d_fh is not None
-                            _write_summary_chrom_rows(s_fh, chrom, p_mid, p_val, p_dist, is_gff)
+                            _write_summary_chrom_rows(
+                                s_fh,
+                                chrom,
+                                p_mid,
+                                p_val,
+                                p_dist,
+                                is_gff,
+                                strict_gff3=strict_gff3,
+                            )
                             _write_details_chrom_rows(
                                 d_fh,
                                 chrom,
@@ -2427,6 +3113,7 @@ def _process_cwpair_file_low_memory(
                     all_val,
                     all_dist,
                     order,
+                    strict_gff3=strict_gff3,
                 )
             else:
                 empty_i32 = np.empty(0, dtype=np.int32)
@@ -2450,6 +3137,7 @@ def _process_cwpair_file_low_memory(
                     empty_f64,
                     empty_i64,
                     empty_idx,
+                    strict_gff3=strict_gff3,
                 )
 
         if final_counts is not None:
@@ -2544,18 +3232,21 @@ def process_cwpair_file(
     gzip_output: bool = False,
     generate_plots: bool = True,
     low_memory: bool = True,
+    strict_gff3: bool = False,
+    weighted_mode: bool = False,
+    unbiased_midpoint: bool = False,
 ) -> list[dict]:
     """Run CWPair on a peak file and write legacy-compatible outputs.
 
     Writes ``S_`` (summary), ``D_`` (detailed pairs), ``O_`` (orphans),
     ``statistics.txt``, and (when ``generate_plots=True``) ``P_``, ``F_``,
     and ``C_`` histogram plots. Supports ``method`` in
-    ``{"mode", "closest", "largest", "all"}``.
+    ``{"mode", "closest", "largest", "optimal", "all"}`` (where ``"all"``
+    expands to the three legacy methods ``"mode"``, ``"closest"``, ``"largest"``).
 
     When ``low_memory=True`` (the default), uses a compact columnar NumPy +
-    Numba streaming backend (24 bytes/peak) that avoids boxing ``CalledPeak``
-    and ``PeakPair`` objects in RAM while maintaining exact output parity with
-    :func:`pair_peaks`.
+    Numba streaming backend that avoids boxing ``CalledPeak`` and ``PeakPair``
+    objects in RAM while maintaining exact output parity with :func:`pair_peaks`.
     """
     method_norm = method.lower()
     if method_norm not in VALID_CLI_METHODS:
@@ -2590,7 +3281,7 @@ def process_cwpair_file(
         )
 
     in_path = Path(input_path)
-    methods = list(VALID_PAIR_METHODS) if method_norm == "all" else [method_norm]
+    methods = list(_LEGACY_ALL_METHODS) if method_norm == "all" else [method_norm]
 
     if low_memory:
         return _process_cwpair_file_low_memory(
@@ -2608,6 +3299,9 @@ def process_cwpair_file(
             sort_score_norm=sort_score_norm,
             gzip_output=gzip_output,
             generate_plots=generate_plots,
+            strict_gff3=strict_gff3,
+            weighted_mode=weighted_mode,
+            unbiased_midpoint=unbiased_midpoint,
         )
 
     peaks = parse_peak_file(in_path)
@@ -2639,6 +3333,8 @@ def process_cwpair_file(
             threshold=threshold,
             sort_chrom=sort_chrom_norm,
             sort_score=sort_score_norm,
+            weighted_mode=weighted_mode,
+            unbiased_midpoint=unbiased_midpoint,
         )
         results_by_method[m] = result
 
@@ -2646,7 +3342,9 @@ def process_cwpair_file(
         detail_path = method_dir / f"D_{stem}.txt{gz_suffix}"
         orphan_path = method_dir / f"O_{stem}.txt{gz_suffix}"
 
-        _write_summary(result.pairs, summary_path, fmt_norm, gzip_output)
+        _write_summary(
+            result.pairs, summary_path, fmt_norm, gzip_output, strict_gff3=strict_gff3
+        )
         _write_details(result.pairs, detail_path, gzip_output)
         _write_orphans(result.orphans, orphan_path, gzip_output)
 

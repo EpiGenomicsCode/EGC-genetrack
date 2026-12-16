@@ -164,9 +164,14 @@ def _add_genetrack_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--read-mode",
-        choices=["read1", "read2", "all", "midpoint"],
+        choices=["read1", "read2", "all", "midpoint", "midpoint-stranded"],
         default="read1",
         help="BAM tag extraction mode (default: read1 — 5' end of Read 1 for PE or all reads for SE).",
+    )
+    parser.add_argument(
+        "--midpoint-stranded",
+        action="store_true",
+        help="In midpoint mode, preserve Read 1 strand instead of emitting unstranded (forward-channel) fragment midpoints.",
     )
     parser.add_argument(
         "--min-mapq",
@@ -226,6 +231,34 @@ def _add_genetrack_args(parser: argparse.ArgumentParser) -> None:
         help="Rank exclusion candidates by raw read sum before smoothed height (legacy v2 tie order).",
     )
     parser.add_argument(
+        "--normalize-kernel",
+        action="store_true",
+        help="Normalize the discrete Gaussian kernel to sum to 1.0 (useful for sub-bp sigma < 1).",
+    )
+    parser.add_argument(
+        "--strand-symmetric-ties",
+        action="store_true",
+        help="Break exclusion coordinate ties toward larger coordinates on '-' strand for exact reverse-complement symmetry.",
+    )
+    parser.add_argument(
+        "--stats",
+        dest="compute_stats",
+        action="store_true",
+        help="Compute Poisson p-values and genome-wide Benjamini-Hochberg q-values per called peak.",
+    )
+    parser.add_argument(
+        "--control",
+        dest="control_path",
+        default=None,
+        help="Optional control/input BAM/IDX/GFF/BED file for local background lambda estimation (enables --stats).",
+    )
+    parser.add_argument(
+        "--max-qvalue",
+        type=float,
+        default=None,
+        help="Optional BH q-value threshold (e.g. 0.01) to filter called peaks (enables --stats).",
+    )
+    parser.add_argument(
         "--estimate-resources",
         action="store_true",
         help="Print estimated peak RAM and sizing guidance for the inputs and exit 0 without calling peaks.",
@@ -272,6 +305,12 @@ def _run_genetrack_args(args: argparse.Namespace) -> int:
             write_bedgraph=args.bedgraph,
             export_idx=args.export_idx,
             legacy_exclusion=args.legacy_exclusion,
+            midpoint_stranded=args.midpoint_stranded,
+            normalize_kernel=args.normalize_kernel,
+            strand_symmetric_ties=args.strand_symmetric_ties,
+            compute_stats=args.compute_stats,
+            control_path=args.control_path,
+            max_qvalue=args.max_qvalue,
             threads=args.threads,
             read_mode=args.read_mode,
             min_mapq=args.min_mapq,
@@ -311,7 +350,7 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-m",
         "--method",
-        choices=["mode", "closest", "largest", "all"],
+        choices=["mode", "closest", "largest", "optimal", "all"],
         default="mode",
         help="Watson-Crick matching method (default: mode).",
     )
@@ -386,6 +425,21 @@ def _add_cwpair_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--output-dir", default=None, help="Explicit output directory.")
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib plots.")
     parser.add_argument(
+        "--weighted-mode",
+        action="store_true",
+        help="Weight candidate C-W distance mode histogram bins by min(watson_val, crick_val).",
+    )
+    parser.add_argument(
+        "--unbiased-midpoint",
+        action="store_true",
+        help="Use round-half-to-even for odd-distance pair midpoints (eliminates -0.5 bp floor bias).",
+    )
+    parser.add_argument(
+        "--strict-gff3",
+        action="store_true",
+        help="Emit ##gff-version 3 header and 1-bp closed intervals (start == end == midpoint) in GFF output.",
+    )
+    parser.add_argument(
         "--low-memory",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -444,6 +498,9 @@ def _run_cwpair_args(args: argparse.Namespace) -> int:
             gzip_output=args.gzip,
             generate_plots=not args.no_plots,
             low_memory=args.low_memory,
+            strict_gff3=args.strict_gff3,
+            weighted_mode=args.weighted_mode,
+            unbiased_midpoint=args.unbiased_midpoint,
         )
         all_stats.extend(stats)
     if len(files) > 1:
@@ -540,6 +597,44 @@ def _add_repmatch_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--no-plots", action="store_true", help="Skip generating matplotlib histograms.")
     parser.add_argument(
+        "--normalization",
+        choices=["legacy", "deseq", "shared"],
+        default="legacy",
+        help="Cross-replicate count normalization strategy (default: legacy; options: legacy, deseq, shared).",
+    )
+    parser.add_argument(
+        "--order-independent",
+        action="store_true",
+        help="Use global pooled value-descending seeding so replicate matching is invariant to CLI file order.",
+    )
+    parser.add_argument(
+        "--max-span",
+        type=int,
+        default=None,
+        help="Maximum genomic span (max_mid - min_mid, in bp) allowed for a matched group to prevent single-linkage chaining.",
+    )
+    parser.add_argument(
+        "--missing-as-zero",
+        action="store_true",
+        help="Compute group normalized_value median across all R replicates treating absent replicates as 0.0.",
+    )
+    parser.add_argument(
+        "--estimate-fdr",
+        action="store_true",
+        help="Estimate empirical spatial-coincidence FDR via a shifted-coordinate null matching pass.",
+    )
+    parser.add_argument(
+        "--fdr-shift",
+        type=int,
+        default=500,
+        help="Coordinate shift (bp) per replicate for --estimate-fdr null pass (default: 500).",
+    )
+    parser.add_argument(
+        "--strict-gff3",
+        action="store_true",
+        help="Emit ##gff-version 3 header and 1-bp closed intervals (start == end == midpoint) in GFF output.",
+    )
+    parser.add_argument(
         "--low-memory",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -614,15 +709,32 @@ def _run_repmatch_args(args: argparse.Namespace) -> int:
         generate_plots=not args.no_plots,
         low_memory=effective_low_memory,
         temp_dir=args.temp_dir,
+        strict_gff3=args.strict_gff3,
+        normalization=args.normalization,
+        order_independent=args.order_independent,
+        max_span=args.max_span,
+        missing_as_zero=args.missing_as_zero,
+        estimate_fdr=args.estimate_fdr,
+        fdr_shift_bp=args.fdr_shift,
     )
     for res in results:
         n_groups, n_orphans = _repmatch_counts(res)
-        logger.info(
-            "RepMatch (%s): %d matched groups, %d orphans",
-            res.method,
-            n_groups,
-            n_orphans,
-        )
+        if res.empirical_fdr is not None:
+            logger.info(
+                "RepMatch (%s): %d matched groups, %d orphans (null_shifted=%s, empirical_fdr=%.4f)",
+                res.method,
+                n_groups,
+                n_orphans,
+                res.null_shifted_groups,
+                res.empirical_fdr,
+            )
+        else:
+            logger.info(
+                "RepMatch (%s): %d matched groups, %d orphans",
+                res.method,
+                n_groups,
+                n_orphans,
+            )
     _log_peak_rss(args.verbose)
     return 0
 
@@ -660,6 +772,11 @@ def _add_gff2repmatch_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Shift '+' peaks by +fragment_size//2 and '-' peaks by -fragment_size//2 and recenter.",
     )
+    parser.add_argument(
+        "--strict-gff3",
+        action="store_true",
+        help="Emit ##gff-version 3 header and 1-bp closed intervals (end == start) when recentering/shifting.",
+    )
 
 
 def _run_gff2repmatch_args(args: argparse.Namespace) -> int:
@@ -669,6 +786,7 @@ def _run_gff2repmatch_args(args: argparse.Namespace) -> int:
         fragment_size=args.fragment_size,
         shift_strands=args.shift_strands,
         recenter_to_midpoint=args.recenter,
+        strict_gff3=args.strict_gff3,
     )
     logger.info("Converted %d peaks -> %s", count, args.output_gff)
     return 0
@@ -694,6 +812,7 @@ def _run_bam2idx_args(args: argparse.Namespace) -> int:
     chrom_iter = iter_reads_chromosomes(
         args.input_bam,
         read_mode=args.read_mode,
+        midpoint_stranded=args.midpoint_stranded,
         min_mapq=args.min_mapq,
         filter_duplicates=not args.keep_duplicates,
         proper_pair=args.proper_pair,
@@ -885,6 +1004,12 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             fmt="gff",
             write_bedgraph=args.bedgraph,
             legacy_exclusion=args.legacy_exclusion,
+            midpoint_stranded=args.midpoint_stranded,
+            normalize_kernel=args.normalize_kernel,
+            strand_symmetric_ties=args.strand_symmetric_ties,
+            compute_stats=args.compute_stats,
+            control_path=args.control_path,
+            max_qvalue=args.max_qvalue,
             threads=args.threads,
             read_mode=args.read_mode,
             min_mapq=args.min_mapq,
@@ -919,6 +1044,9 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
                 plot_format=args.plot_format,
                 generate_plots=not args.no_plots,
                 low_memory=cwpair_low_memory,
+                strict_gff3=args.strict_gff3,
+                weighted_mode=args.cwpair_weighted_mode,
+                unbiased_midpoint=args.cwpair_unbiased_midpoint,
             )
             all_stats.extend(stats)
             if stats:
@@ -964,16 +1092,34 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             generate_plots=not args.no_plots,
             low_memory=rm_low_memory,
             temp_dir=args.repmatch_temp_dir,
+            strict_gff3=args.strict_gff3,
+            normalization=args.repmatch_normalization,
+            order_independent=args.repmatch_order_independent,
+            max_span=args.repmatch_max_span,
+            missing_as_zero=args.repmatch_missing_as_zero,
+            estimate_fdr=args.repmatch_estimate_fdr,
+            fdr_shift_bp=args.repmatch_fdr_shift,
         )
         for res in results:
             n_groups, n_orphans = _repmatch_counts(res)
-            logger.info(
-                "Stage 3 [repmatch %s]: %d matched groups, %d orphans -> %s",
-                res.method,
-                n_groups,
-                n_orphans,
-                rm_dir,
-            )
+            if res.empirical_fdr is not None:
+                logger.info(
+                    "Stage 3 [repmatch %s]: %d matched groups, %d orphans (null_shifted=%s, empirical_fdr=%.4f) -> %s",
+                    res.method,
+                    n_groups,
+                    n_orphans,
+                    res.null_shifted_groups,
+                    res.empirical_fdr,
+                    rm_dir,
+                )
+            else:
+                logger.info(
+                    "Stage 3 [repmatch %s]: %d matched groups, %d orphans -> %s",
+                    res.method,
+                    n_groups,
+                    n_orphans,
+                    rm_dir,
+                )
     elif not args.skip_repmatch and len(repmatch_inputs) < 2:
         logger.info("Skipping Stage 3 [repmatch]: fewer than 2 input replicates provided.")
 
@@ -1009,9 +1155,14 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_b2i.add_argument("output_idx", help="Output scIDX/IDX file.")
     p_b2i.add_argument(
         "--read-mode",
-        choices=["read1", "read2", "all", "midpoint"],
+        choices=["read1", "read2", "all", "midpoint", "midpoint-stranded"],
         default="read1",
         help="BAM tag extraction mode (default: read1).",
+    )
+    p_b2i.add_argument(
+        "--midpoint-stranded",
+        action="store_true",
+        help="In midpoint mode, preserve Read 1 strand instead of emitting unstranded fragment midpoints.",
     )
     p_b2i.add_argument("--min-mapq", type=int, default=0, help="Minimum MAPQ (default: 0).")
     p_b2i.add_argument("--keep-duplicates", action="store_true", help="Include duplicate reads (0x400).")
@@ -1049,7 +1200,12 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("-u", "--up-width", type=int, default=0)
     p_pipe.add_argument("-d", "--down-width", type=int, default=0)
     p_pipe.add_argument("-F", "--filter", dest="min_reads", type=float, default=1.0)
-    p_pipe.add_argument("--read-mode", choices=["read1", "read2", "all", "midpoint"], default="read1")
+    p_pipe.add_argument(
+        "--read-mode",
+        choices=["read1", "read2", "all", "midpoint", "midpoint-stranded"],
+        default="read1",
+    )
+    p_pipe.add_argument("--midpoint-stranded", action="store_true")
     p_pipe.add_argument("--min-mapq", type=int, default=0)
     p_pipe.add_argument("--keep-duplicates", action="store_true")
     p_pipe.add_argument("--proper-pair", action="store_true")
@@ -1060,13 +1216,20 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("-t", "--threads", type=int, default=1)
     p_pipe.add_argument("--bedgraph", action="store_true")
     p_pipe.add_argument("--legacy-exclusion", action="store_true")
+    p_pipe.add_argument("--normalize-kernel", action="store_true")
+    p_pipe.add_argument("--strand-symmetric-ties", action="store_true")
+    p_pipe.add_argument("--stats", dest="compute_stats", action="store_true")
+    p_pipe.add_argument("--control", dest="control_path", default=None)
+    p_pipe.add_argument("--max-qvalue", type=float, default=None)
     # CWPair options
     p_pipe.add_argument("--skip-cwpair", action="store_true", help="Pass GeneTrack peaks directly to RepMatch.")
-    p_pipe.add_argument("--cwpair-method", choices=["mode", "closest", "largest"], default="mode")
+    p_pipe.add_argument("--cwpair-method", choices=["mode", "closest", "largest", "optimal"], default="mode")
     p_pipe.add_argument("--cwpair-up", type=int, default=50)
     p_pipe.add_argument("--cwpair-down", type=int, default=100)
     p_pipe.add_argument("--cwpair-binsize", type=int, default=1)
     p_pipe.add_argument("--cwpair-threshold", type=float, default=0.0)
+    p_pipe.add_argument("--cwpair-weighted-mode", action="store_true")
+    p_pipe.add_argument("--cwpair-unbiased-midpoint", action="store_true")
     # RepMatch options
     p_pipe.add_argument("--skip-repmatch", action="store_true", help="Stop after GeneTrack/CWPair.")
     p_pipe.add_argument("--repmatch-method", choices=["closest", "largest", "all"], default="closest")
@@ -1075,6 +1238,16 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("--repmatch-replicates", type=int, default=2)
     p_pipe.add_argument("--repmatch-low-limit", type=int, default=-1000)
     p_pipe.add_argument("--repmatch-up-limit", type=int, default=1000)
+    p_pipe.add_argument(
+        "--repmatch-normalization",
+        choices=["legacy", "deseq", "shared"],
+        default="legacy",
+    )
+    p_pipe.add_argument("--repmatch-order-independent", action="store_true")
+    p_pipe.add_argument("--repmatch-max-span", type=int, default=None)
+    p_pipe.add_argument("--repmatch-missing-as-zero", action="store_true")
+    p_pipe.add_argument("--repmatch-estimate-fdr", action="store_true")
+    p_pipe.add_argument("--repmatch-fdr-shift", type=int, default=500)
     p_pipe.add_argument(
         "--repmatch-temp-dir",
         "--temp-dir",
@@ -1087,6 +1260,7 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     )
     p_pipe.add_argument("--strand-aware", action="store_true")
     # Shared output options
+    p_pipe.add_argument("--strict-gff3", action="store_true")
     p_pipe.add_argument("-p", "--plot-format", choices=["png", "pdf", "svg"], default="pdf")
     p_pipe.add_argument("--no-plots", action="store_true")
     p_pipe.add_argument(

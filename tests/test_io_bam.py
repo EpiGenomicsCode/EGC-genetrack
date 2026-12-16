@@ -216,7 +216,27 @@ def test_pe_bam_all_read_modes_and_insert_filters(tmp_path: Path) -> None:
     assert rall["chr1"] == ({100: 1, 450: 1, 800: 1}, {299: 1, 599: 1})
 
     rmid = _cr_to_dicts(list(iter_bam_chromosomes(bam, read_mode="midpoint")))
-    assert rmid["chr1"] == ({199: 1}, {524: 1})  # pairC excluded (not proper pair)
+    # Unstranded dyads on '+': Pair A (199), Pair B (524), Pair C (1049; proper_pair=False)
+    assert rmid["chr1"] == ({199: 1, 524: 1, 1049: 1}, {})
+
+    rmid_pp = _cr_to_dicts(
+        list(iter_bam_chromosomes(bam, read_mode="midpoint", proper_pair=True))
+    )
+    assert rmid_pp["chr1"] == ({199: 1, 524: 1}, {})  # pairC excluded when proper_pair=True
+
+    rmid_str = _cr_to_dicts(
+        list(
+            iter_bam_chromosomes(
+                bam, read_mode="midpoint", midpoint_stranded=True, proper_pair=True
+            )
+        )
+    )
+    assert rmid_str["chr1"] == ({199: 1}, {524: 1})
+
+    rmid_str_alias = _cr_to_dicts(
+        list(iter_bam_chromosomes(bam, read_mode="midpoint-stranded", proper_pair=True))
+    )
+    assert rmid_str_alias["chr1"] == ({199: 1}, {524: 1})
 
     # Insert size bounds: only Pair B (|tlen|=150) falls in [120, 180]
     rins = _cr_to_dicts(
@@ -226,6 +246,77 @@ def test_pe_bam_all_read_modes_and_insert_filters(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="read_mode"):
         list(iter_bam_chromosomes(bam, read_mode="invalid"))
+
+
+def test_pe_midpoint_dovetail_contained_and_all_scanners_parity(tmp_path: Path) -> None:
+    """Dove-tailed/contained pairs, mate-unmapped filter, and R1 strand bit across all scanners."""
+    seq = "A" * 50
+    qual = "I" * 50
+    # Pair D1 (dove-tailed/contained): R1 rev (flag 83) at 100 (covers 100..149),
+    #   R2 fwd (flag 163) at 105 (covers 105..154), template [100..154], tlen = -55.
+    #   left1 = min(100, 105) = 100 -> midpoint = (100*2 + 55 - 1)//2 = 127.
+    # Pair D2 (dove-tailed with positive tlen on rev R1): R1 rev (flag 83) at 200,
+    #   R2 fwd (flag 163) at 205, tlen = +55 -> midpoint = 227, R1 strand = '-'.
+    # Pair M_unmap: mate unmapped (flag 0x1|0x8|0x40 = 73) with non-zero tlen -> excluded!
+    sam_lines = [
+        "@HD\tVN:1.6\tSO:coordinate",
+        "@SQ\tSN:chr1\tLN:10000",
+        f"dove1\t83\tchr1\t100\t60\t50M\t=\t105\t-55\t{seq}\t{qual}",
+        f"dove1\t163\tchr1\t105\t60\t50M\t=\t100\t55\t{seq}\t{qual}",
+        f"dove2\t83\tchr1\t200\t60\t50M\t=\t205\t55\t{seq}\t{qual}",
+        f"dove2\t163\tchr1\t205\t60\t50M\t=\t200\t-55\t{seq}\t{qual}",
+        f"mate_unmap\t73\tchr1\t400\t60\t50M\t=\t400\t100\t{seq}\t{qual}",
+    ]
+    bam = _sam_to_bam("\n".join(sam_lines) + "\n", tmp_path / "dove.bam", sort=True)
+    sam_path = bam.with_suffix(".sam")
+
+    # Default unstranded midpoint: both in fwd, mate_unmap excluded
+    res_unstr = _cr_to_dicts(list(iter_bam_chromosomes(bam, read_mode="midpoint")))
+    assert res_unstr["chr1"] == ({127: 1, 227: 1}, {})
+
+    # Stranded midpoint: uses R1's 0x10 bit (both are reverse!), NOT tlen < 0
+    res_str = _cr_to_dicts(
+        list(iter_bam_chromosomes(bam, read_mode="midpoint", midpoint_stranded=True))
+    )
+    assert res_str["chr1"] == ({}, {127: 1, 227: 1})
+
+    # Verify exact parity with pure-Python BAM scanner and text SAM scanner
+    for mode_id, expected in ((3, res_unstr), (4, res_str)):
+        with bam.open("rb") as fh:
+            res_py = _cr_to_dicts(
+                list(
+                    _iter_uncompressed_bam_stream(
+                        _iter_bgzf_chunks(fh),
+                        read_mode_id=mode_id,
+                        min_mapq=0,
+                        reject_flags=0xF04,
+                        require_proper_pair=False,
+                        min_insert=-1,
+                        max_insert=-1,
+                        shift=0,
+                        chrom=None,
+                        use_numba=False,
+                    )
+                )
+            )
+        assert res_py == expected
+
+        res_sam = _cr_to_dicts(
+            list(
+                _iter_sam_text(
+                    sam_path,
+                    read_mode_id=mode_id,
+                    min_mapq=0,
+                    reject_flags=0xF04,
+                    require_proper_pair=False,
+                    min_insert=-1,
+                    max_insert=-1,
+                    shift=0,
+                    chrom=None,
+                )
+            )
+        )
+        assert res_sam == expected
 
 
 # ---------------------------------------------------------------------------
@@ -792,3 +883,98 @@ def test_streaming_writers_scidx_and_peaks(tmp_path: Path) -> None:
     with PeakStreamWriter(gz_path, fmt="gff") as pw:
         pw.write_peaks(all_peaks)
     assert len(read_called_peaks(gz_path)) == 4
+
+
+def test_gff_index_clamped_roundtrip_stats_and_zero_length_bed(tmp_path: Path) -> None:
+    """Verify GFF index= roundtrip on start=1 clamped peaks, optional stats, and 0-length BED."""
+    clamped_peak = CalledPeak(
+        chrom="chr1",
+        strand="+",
+        index=3,
+        start=1,
+        end=13,
+        value=25.0,
+        stddev=0.8,
+        height=4.2,
+        explicit_index=True,
+        neg_log10_pvalue=12.3456,
+        neg_log10_qvalue=10.5678,
+    )
+    plain_peak = CalledPeak(
+        chrom="chr1",
+        strand="-",
+        index=500,
+        start=495,
+        end=515,
+        value=35.0,
+        stddev=1.1,
+        height=5.0,
+        explicit_index=True,
+    )
+    peaks = [clamped_peak, plain_peak]
+
+    for fmt, ext in (("gff", "gff"), ("narrowpeak", "narrowPeak")):
+        p_bulk = write_called_peaks(peaks, tmp_path / f"stats_bulk.{ext}", fmt=fmt)
+        p_arr = tmp_path / f"stats_arr.{ext}"
+        with PeakStreamWriter(p_arr, fmt=fmt) as pw:
+            pw.write_arrays(
+                "chr1",
+                np.array([0, 1], dtype=np.uint8),
+                np.array([3, 500], dtype=np.int64),
+                np.array([1, 495], dtype=np.int64),
+                np.array([13, 515], dtype=np.int64),
+                np.array([25.0, 35.0], dtype=np.float64),
+                np.array([0.8, 1.1], dtype=np.float64),
+                np.array([4.2, 5.0], dtype=np.float64),
+                neg_log10_pvalues=np.array([12.3456, -1.0], dtype=np.float64),
+                neg_log10_qvalues=np.array([10.5678, -1.0], dtype=np.float64),
+            )
+        assert p_arr.read_bytes() == p_bulk.read_bytes()
+
+        back = read_called_peaks(p_bulk)
+        assert len(back) == 2
+        assert back[0].index == 3
+        assert back[0].midpoint == 3
+        assert back[0].start == 1
+        assert back[0].end == 13
+        assert back[0].explicit_index is True
+        assert back[0].center2 == 6
+        assert back[0].neg_log10_pvalue == pytest.approx(12.3456, abs=1e-4)
+        assert back[0].neg_log10_qvalue == pytest.approx(10.5678, abs=1e-4)
+
+        assert back[1].index == 500
+        assert back[1].midpoint == 500
+        assert back[1].explicit_index is True
+        assert back[1].neg_log10_pvalue == -1.0
+        assert back[1].neg_log10_qvalue == -1.0
+
+    # Legacy GFF without index= preserves odd-width center2 = start + end
+    legacy_gff = tmp_path / "legacy.gff"
+    legacy_gff.write_text(
+        "chr1\tgenetrack\t.\t100\t121\t30\t+\t.\tstddev=1.0\n"
+        "chr1\tgenetrack\t.\t135\t156\t30\t-\t.\tstddev=1.0\n",
+        encoding="utf-8",
+    )
+    leg = read_called_peaks(legacy_gff)
+    assert leg[0].explicit_index is False
+    assert leg[0].index == 110
+    assert leg[0].center2 == 221
+    assert leg[1].center2 == 291
+    assert (leg[0].center2 + leg[1].center2) // 4 == 128
+
+    # 0-length BED (end1 <= start0) in both read_called_peaks and read_replicate_peaks
+    zero_bed = tmp_path / "zero_len.bed"
+    zero_bed.write_text(
+        "chr1\t100\t100\tp1\t25\t+\n"
+        "chr1\t200\t195\tp2\t10\t-\n",
+        encoding="utf-8",
+    )
+    called_z = read_called_peaks(zero_bed)
+    assert len(called_z) == 2
+    assert (called_z[0].start, called_z[0].end, called_z[0].midpoint) == (101, 101, 101)
+    assert (called_z[1].start, called_z[1].end, called_z[1].midpoint) == (201, 201, 201)
+
+    rep_z = read_replicate_peaks(zero_bed, replicate_id=1)
+    assert len(rep_z) == 2
+    assert rep_z[0].midpoint == 101
+    assert rep_z[1].midpoint == 201

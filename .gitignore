@@ -12,3 +12,5 @@ dist/
 .coverage
 htmlcov/
 .DS_Store
+/data/
+benchmarks/data/

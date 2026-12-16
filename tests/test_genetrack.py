@@ -1286,4 +1286,408 @@ def test_chromosome_left_edge_clamping_and_exact_stats() -> None:
             _assert_peaks_exact_parity(chk_edge, ref_edge)
 
 
+# ---------------------------------------------------------------------------
+# Opt-in upgrades: normalize_kernel, strand_symmetric_ties, Poisson/BH stats
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_kernel_at_small_sigma(tmp_path: Path) -> None:
+    """normalize_kernel=True conserves discrete probability mass at narrow sigma=0.25."""
+    k_raw, hw_raw = build_gaussian_kernel(0.25, normalize=False)
+    k_norm, hw_norm = build_gaussian_kernel(0.25, normalize=True)
+    assert hw_raw == hw_norm == 1
+    assert k_raw.sum() > 1.5
+    assert k_norm.sum() == pytest.approx(1.0, abs=1e-15)
+
+    cr = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([500], dtype=np.int64),
+        fwd_cnt=np.array([20], dtype=np.int64),
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    p_raw = call_peaks_chromosome(cr, sigma=0.25, exclusion=10, normalize_kernel=False)
+    p_norm = call_peaks_chromosome(cr, sigma=0.25, exclusion=10, normalize_kernel=True)
+    assert len(p_raw) == len(p_norm) == 1
+    assert p_raw[0].height > 30.0
+    assert p_norm[0].height <= 20.0
+    assert p_norm[0].height == pytest.approx(20.0 * float(k_norm[hw_norm]), rel=1e-12)
+
+    idx_path = write_scidx([cr], tmp_path / "narrow.scidx")
+    out_c, peaks_c = call_peaks_file(
+        idx_path,
+        output_path=tmp_path / "norm_collect.gff",
+        sigma=0.25,
+        exclusion=10,
+        normalize_kernel=True,
+    )
+    out_s, n_s = stream_peaks_file(
+        idx_path,
+        output_path=tmp_path / "norm_stream.gff",
+        sigma=0.25,
+        exclusion=10,
+        normalize_kernel=True,
+    )
+    assert n_s == len(peaks_c) == 1
+    assert out_s.read_bytes() == out_c.read_bytes()
+
+
+def test_strand_symmetric_ties_exact_reverse_complement_invariance() -> None:
+    """strand_symmetric_ties=True gives exact reverse-complement invariance across ties."""
+    chrom_len = 10_000
+    # Mix of:
+    # - Flat plateau [1000, 1001] with identical counts [10, 10]
+    # - Equal-height competing peaks within excl_half=10 at [2000, 2008] with counts [15, 15]
+    # - Multi-peak chain [4000, 4008, 4016] with counts [20, 20, 20]
+    fwd_pos = np.array([1000, 1001, 2000, 2008, 4000, 4008, 4016], dtype=np.int64)
+    fwd_cnt = np.array([10, 10, 15, 15, 20, 20, 20], dtype=np.int64)
+    # Exact reverse-complement mirror on '-' strand
+    rev_pos = (chrom_len + 1 - fwd_pos)[::-1].copy()
+    rev_cnt = fwd_cnt[::-1].copy()
+
+    cr = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=fwd_pos,
+        fwd_cnt=fwd_cnt,
+        rev_pos=rev_pos,
+        rev_cnt=rev_cnt,
+    )
+
+    # Default (strand_symmetric_ties=False): both strands break ties toward smaller coord
+    p_default = call_peaks_chromosome(
+        cr, sigma=1.5, exclusion=20, min_reads=1.0, strand_symmetric_ties=False
+    )
+    fwd_def = [p.index for p in p_default if p.strand == "+"]
+    rev_def = [p.index for p in p_default if p.strand == "-"]
+    assert 1000 in fwd_def
+    # Mirror of [1000, 1001] is [9000, 9001]; default picks 9000 (not mirror 9001!)
+    assert 9000 in rev_def
+
+    # With strand_symmetric_ties=True: exact mirror across Numba/Python & legacy/default
+    for legacy_excl in (False, True):
+        for use_nb in (True, False):
+            peaks = call_peaks_chromosome(
+                cr,
+                sigma=1.5,
+                exclusion=20,
+                up_width=5,
+                down_width=15,
+                min_reads=1.0,
+                legacy_exclusion=legacy_excl,
+                strand_symmetric_ties=True,
+                _use_numba=use_nb,
+            )
+            f_peaks = sorted([p for p in peaks if p.strand == "+"], key=lambda p: p.index)
+            r_peaks = sorted([p for p in peaks if p.strand == "-"], key=lambda p: -p.index)
+            assert len(f_peaks) == len(r_peaks) >= 3
+            for fp, rp in zip(f_peaks, r_peaks):
+                assert rp.index == chrom_len + 1 - fp.index
+                assert rp.start == chrom_len + 1 - fp.end
+                assert rp.end == chrom_len + 1 - fp.start
+                assert rp.value == fp.value
+                assert rp.height == pytest.approx(fp.height, rel=1e-12, abs=1e-12)
+                assert rp.stddev == pytest.approx(fp.stddev, rel=1e-12, abs=1e-12)
+
+
+def test_poisson_stats_control_and_genomewide_bh_fdr(tmp_path: Path) -> None:
+    """Verify Poisson p-values, depth-scaled control suppression, max_qvalue, and genome-wide BH."""
+    from scipy.stats import poisson as scipy_poisson
+
+    # --- Part A: Single chromosome with strong peak + weak noise peak (no control) ---
+    # Uniform sparse background of 1 read every 100 bp across 1..20_000 (200 reads)
+    bg_pos = np.arange(100, 20_001, 100, dtype=np.int64)
+    bg_cnt = np.ones(bg_pos.size, dtype=np.int64)
+    # Inject a strong peak (50 reads) at 5000 and a weak blip (2 reads) at 15000
+    pos = bg_pos.copy()
+    cnt = bg_cnt.copy()
+    cnt[np.searchsorted(pos, 5000)] = 50
+    cnt[np.searchsorted(pos, 15000)] = 2
+    cr_a = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=pos,
+        fwd_cnt=cnt,
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+
+    peaks_a = call_peaks_chromosome(
+        cr_a, sigma=5.0, exclusion=20, min_reads=1.0, compute_stats=True
+    )
+    assert len(peaks_a) == 2
+    by_idx_a = {p.index: p for p in peaks_a}
+    assert by_idx_a[5000].neg_log10_pvalue > 30.0
+    assert by_idx_a[5000].neg_log10_qvalue > 30.0
+    assert by_idx_a[15000].neg_log10_pvalue < 3.0
+    assert by_idx_a[5000].neg_log10_qvalue <= by_idx_a[5000].neg_log10_pvalue + 1e-12
+
+    # Filtering by max_qvalue=0.001 keeps only the strong peak at 5000
+    peaks_filt = call_peaks_chromosome(
+        cr_a, sigma=5.0, exclusion=20, min_reads=1.0, max_qvalue=0.001
+    )
+    assert [p.index for p in peaks_filt] == [5000]
+
+    # --- Part B: Depth-scaled control suppresses matched artifact spike ---
+    # Treatment: 50 reads at 2000 (true peak) + 50 reads at 12000 (artifact) + sparse bg
+    t_pos = np.unique(np.concatenate([bg_pos, np.array([2000, 12000], dtype=np.int64)]))
+    t_cnt = np.ones(t_pos.size, dtype=np.int64)
+    t_cnt[np.searchsorted(t_pos, 2000)] = 50
+    t_cnt[np.searchsorted(t_pos, 12000)] = 50
+    # Control (half depth): 25 reads at 12000 (artifact!) + 1 read every 200 bp
+    c_bg = np.arange(200, 20_001, 200, dtype=np.int64)
+    c_pos = np.unique(np.concatenate([c_bg, np.array([12000], dtype=np.int64)]))
+    c_cnt = np.ones(c_pos.size, dtype=np.int64)
+    c_cnt[np.searchsorted(c_pos, 12000)] = 25
+
+    cr_treat = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=t_pos,
+        fwd_cnt=t_cnt,
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    cr_ctrl = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=c_pos,
+        fwd_cnt=c_cnt,
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    peaks_ctrl = call_peaks_chromosome(
+        cr_treat, sigma=5.0, exclusion=20, min_reads=10.0, control_reads=cr_ctrl
+    )
+    by_idx_c = {p.index: p for p in peaks_ctrl}
+    assert set(by_idx_c) == {2000, 12000}
+    assert by_idx_c[2000].neg_log10_pvalue > 25.0
+    assert by_idx_c[12000].neg_log10_pvalue < 1.0  # suppressed by depth-scaled control!
+
+    peaks_ctrl_filt = call_peaks_chromosome(
+        cr_treat,
+        sigma=5.0,
+        exclusion=20,
+        min_reads=10.0,
+        control_reads=cr_ctrl,
+        max_qvalue=0.05,
+    )
+    assert [p.index for p in peaks_ctrl_filt] == [2000]
+
+    # --- Part C: Genome-wide BH FDR across multiple chromosomes + stream/collect parity ---
+    # chr1 has 2 peaks (strong @ 2000, moderate @ 12000); chr2 has 10 weak peaks (count=2)
+    c2_pos = np.arange(1000, 11_000, 1000, dtype=np.int64)
+    c2_cnt = np.full(c2_pos.size, 2, dtype=np.int64)
+    cr_chr2 = ChromosomeReads(
+        chrom="chr2",
+        fwd_pos=c2_pos,
+        fwd_cnt=c2_cnt,
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    treat_idx = write_scidx([cr_treat, cr_chr2], tmp_path / "treat.scidx")
+    ctrl_idx = write_scidx([cr_ctrl], tmp_path / "ctrl.scidx")
+
+    for fmt, ext in (("gff", "gff"), ("narrowpeak", "narrowPeak")):
+        out_col, peaks_gw = call_peaks_file(
+            treat_idx,
+            output_path=tmp_path / f"gw_collect.{ext}",
+            sigma=5.0,
+            exclusion=20,
+            min_reads=1.0,
+            fmt=fmt,
+            compute_stats=True,
+        )
+        out_str, n_str = stream_peaks_file(
+            treat_idx,
+            output_path=tmp_path / f"gw_stream.{ext}",
+            sigma=5.0,
+            exclusion=20,
+            min_reads=1.0,
+            fmt=fmt,
+            compute_stats=True,
+        )
+        assert n_str == len(peaks_gw) == 12
+        assert out_str.read_bytes() == out_col.read_bytes()
+
+        # Verify genome-wide BH (m=12), NOT per-chromosome BH (m=2 on chr1)
+        pvals_gw = np.array([p.neg_log10_pvalue for p in peaks_gw], dtype=np.float64)
+        qvals_gw = np.array([p.neg_log10_qvalue for p in peaks_gw], dtype=np.float64)
+        # Two tied top peaks (2000 and 12000, both 50 reads): BH step-up yields m/2 = 6
+        # (whereas per-chromosome BH on chr1 alone would give m/2 = 1 -> q == p!).
+        top_i = int(np.argmax(pvals_gw))
+        assert qvals_gw[top_i] == pytest.approx(
+            pvals_gw[top_i] - math.log10(6.0), abs=1e-9
+        )
+        assert qvals_gw[top_i] < pvals_gw[top_i] - 0.5  # strictly penalized by chr2's 10 peaks
+
+        # Roundtrip through read_called_peaks preserves p & q values
+        back = read_called_peaks(out_col)
+        assert len(back) == 12
+        for orig, reloaded in zip(peaks_gw, back):
+            assert reloaded.neg_log10_pvalue == pytest.approx(
+                orig.neg_log10_pvalue, abs=1e-3
+            )
+            assert reloaded.neg_log10_qvalue == pytest.approx(
+                orig.neg_log10_qvalue, abs=1e-3
+            )
+
+        # Control + max_qvalue parity between call_peaks_file and stream_peaks_file
+        out_cc, peaks_cc = call_peaks_file(
+            treat_idx,
+            output_path=tmp_path / f"ctrl_collect.{ext}",
+            sigma=5.0,
+            exclusion=20,
+            min_reads=10.0,
+            fmt=fmt,
+            control_path=ctrl_idx,
+            max_qvalue=0.05,
+        )
+        out_cs, n_cs = stream_peaks_file(
+            treat_idx,
+            output_path=tmp_path / f"ctrl_stream.{ext}",
+            sigma=5.0,
+            exclusion=20,
+            min_reads=10.0,
+            fmt=fmt,
+            control_path=ctrl_idx,
+            max_qvalue=0.05,
+        )
+        assert n_cs == len(peaks_cc) == 1
+        assert peaks_cc[0].chrom == "chr1" and peaks_cc[0].index == 2000
+        assert out_cs.read_bytes() == out_cc.read_bytes()
+
+    # Exact numerical check of single-peak Poisson upper-tail formula
+    cr_single = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([5000], dtype=np.int64),
+        fwd_cnt=np.array([25], dtype=np.int64),
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    ps = call_peaks_chromosome(
+        cr_single, sigma=5.0, exclusion=20, min_reads=1.0, compute_stats=True
+    )
+    assert len(ps) == 1
+    expected_mu = (25.0 / 10_000.0) * 21.0
+    expected_nlp = -float(scipy_poisson.logsf(24, expected_mu)) / math.log(10.0)
+    assert ps[0].neg_log10_pvalue == pytest.approx(expected_nlp, rel=1e-12)
+    assert ps[0].neg_log10_qvalue == pytest.approx(expected_nlp, rel=1e-12)
+
+
+def test_strand_symmetric_ties_palindromic_plateau_float64_rc_invariance(
+    tmp_path: Path,
+) -> None:
+    """Palindromic 2-bp flat-top plateaus with float64 summation-order drift are 100% RC-invariant.
+
+    Regression test for real Reb1 12141 chr1 palindromic read layouts (e.g.
+    chr1:159587,159596,159599,159608 at sigma=5.0) where left-to-right scatter
+    convolution differs by 1 ULP between the two plateau bases, causing a 1-bp shift
+    under reverse-complementing unless heights are evaluated with center-outward symmetry.
+    """
+    chrom_len = 230_218
+    # Real 12141 chr1 palindromic layouts that trigger 1-ULP left-vs-right scatter drift at sigma=5.0
+    fwd_pos = np.array(
+        [
+            138_284, 138_290, 138_291, 138_297,
+            159_587, 159_596, 159_599, 159_608,
+        ],
+        dtype=np.int64,
+    )
+    fwd_cnt = np.ones(fwd_pos.size, dtype=np.int64)
+    rev_pos = np.array(
+        [
+            87_894, 87_911, 87_912, 87_929, 87_941,
+            176_123, 176_129, 176_130, 176_136,
+        ],
+        dtype=np.int64,
+    )
+    rev_cnt = np.ones(rev_pos.size, dtype=np.int64)
+
+    cr_orig = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=fwd_pos,
+        fwd_cnt=fwd_cnt,
+        rev_pos=rev_pos,
+        rev_cnt=rev_cnt,
+    )
+    cr_rc = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=(chrom_len + 1 - rev_pos)[::-1].copy(),
+        fwd_cnt=rev_cnt[::-1].copy(),
+        rev_pos=(chrom_len + 1 - fwd_pos)[::-1].copy(),
+        rev_cnt=fwd_cnt[::-1].copy(),
+    )
+
+    ref_sig: list[tuple[str, int, float, float]] | None = None
+    for use_nb, wide_bp in ((True, None), (False, None), (False, 128)):
+        p_orig = call_peaks_chromosome(
+            cr_orig,
+            sigma=5.0,
+            exclusion=20,
+            min_reads=1.0,
+            strand_symmetric_ties=True,
+            _use_numba=use_nb,
+            _wide_conv_bp=wide_bp,
+        )
+        p_rc = call_peaks_chromosome(
+            cr_rc,
+            sigma=5.0,
+            exclusion=20,
+            min_reads=1.0,
+            strand_symmetric_ties=True,
+            _use_numba=use_nb,
+            _wide_conv_bp=wide_bp,
+        )
+
+        # On '+' strand, 5'-upstream (left) plateau edge wins: 159597 (not 159598), 138290 (not 138291)
+        fwd_indices = [p.index for p in p_orig if p.strand == "+"]
+        assert fwd_indices == [138_290, 159_597]
+        # On '-' strand, 5'-upstream (right) plateau edge wins: 87912 (not 87911), 176130 (not 176129)
+        rev_indices = [p.index for p in p_orig if p.strand == "-"]
+        assert rev_indices == [87_912, 176_130]
+
+        orig_sig = sorted((p.strand, p.index, p.value, p.height) for p in p_orig)
+        rc_sig_mapped = sorted(
+            ("-" if p.strand == "+" else "+", chrom_len + 1 - p.index, p.value, p.height)
+            for p in p_rc
+        )
+        assert orig_sig == rc_sig_mapped
+        if ref_sig is None:
+            ref_sig = orig_sig
+        else:
+            assert orig_sig == ref_sig
+
+    # Also verify call_peaks_file and stream_peaks_file produce identical RC-invariant output
+    orig_scidx = write_scidx([cr_orig], tmp_path / "pal_orig.scidx")
+    rc_scidx = write_scidx([cr_rc], tmp_path / "pal_rc.scidx")
+    out_c, peaks_c = call_peaks_file(
+        orig_scidx,
+        output_path=tmp_path / "pal_orig_collect.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=1.0,
+        strand_symmetric_ties=True,
+    )
+    out_s, n_s = stream_peaks_file(
+        orig_scidx,
+        output_path=tmp_path / "pal_orig_stream.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=1.0,
+        strand_symmetric_ties=True,
+    )
+    _, peaks_rc_c = call_peaks_file(
+        rc_scidx,
+        output_path=tmp_path / "pal_rc_collect.gff",
+        sigma=5.0,
+        exclusion=20,
+        min_reads=1.0,
+        strand_symmetric_ties=True,
+    )
+    assert n_s == len(peaks_c) == len(peaks_rc_c) == 4
+    assert out_s.read_bytes() == out_c.read_bytes()
+    assert sorted((p.strand, p.index, p.value) for p in peaks_c) == sorted(
+        ("-" if p.strand == "+" else "+", chrom_len + 1 - p.index, p.value)
+        for p in peaks_rc_c
+    )
+
+
+
 

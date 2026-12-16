@@ -48,7 +48,7 @@ Direct BAM reading works out of the box via a native BGZF block decompressor pai
 | `read1` *(default)* | 5′ end of Read 1 for paired-end BAMs, or 5′ end of all mapped reads for single-end BAMs (`pos + 1` on `+`, `pos + cigar_ref_len` on `-`). | ChIP-exo, single-end ChIP-seq |
 | `read2` | 5′ end of Read 2 for paired-end BAMs. | Paired-end ChIP-exo (sonication/tagmentation end) |
 | `all` | 5′ end of every passing primary read (both Read 1 and Read 2). | Paired-end ChIP-seq / ATAC-seq |
-| `midpoint` | Fragment midpoint from proper paired-end Read 1 + `TLEN`. | MNase-seq nucleosome dyads |
+| `midpoint` | Unstranded fragment midpoint (`+` channel) from mate-mapped paired-end Read 1 + `TLEN` / `PNEXT` (including dove-tailed/contained fragments; gate on `0x2` via `--proper-pair`, or preserve Read 1 strand via `--midpoint-stranded` / `--read-mode midpoint-stranded`). | MNase-seq nucleosome dyads, ATAC-seq |
 
 Default BAM filters exclude unmapped (`0x4`), secondary (`0x100`), QC-fail (`0x200`), supplementary (`0x800`), and PCR/optical duplicate (`0x400`, disable with `--keep-duplicates`) alignments. Additional filters: `--min-mapq`, `--proper-pair`, `--min-insert`, `--max-insert`, `--shift`, and `-c/--chrom`.
 
@@ -121,6 +121,28 @@ replicates = {
 rm_result = match_replicates(replicates, method="closest", distance=50, num_required=2)
 ```
 
+### 4. Opt-In Statistical, Symmetry & Format Upgrades (All Default OFF)
+
+All new flags preserve legacy-compatible default behavior and are opt-in across the standalone tools and `egc-genetrack pipeline`:
+
+| Tool / Stage | New Opt-In Flags | Behavior |
+|---|---|---|
+| `genetrack` / `egc-genetrack call` *(also `pipeline`)* | `--stats`, `--control <file>`, `--max-qvalue <float>` | Computes per-peak local-background Poisson *p*-values (from local `1/5/10 kb` windows or an optional input/control file) and genome-wide Benjamini–Hochberg *q*-values (written to GFF `pvalue=`/`qvalue=` and narrowPeak cols 8–9), with optional `--max-qvalue` filtering. |
+| `genetrack` / `egc-genetrack call` *(also `pipeline`)* | `--normalize-kernel`, `--strand-symmetric-ties`, `--midpoint-stranded` | `--normalize-kernel` normalizes the discrete Gaussian kernel to sum to `1.0` (eliminating attenuation at sub-bp `sigma < 1`). `--strand-symmetric-ties` mirrors exclusion & plateau tie-breaking on the `-` strand for exact reverse-complement invariance. `--midpoint-stranded` (or `--read-mode midpoint-stranded`, also on `egc-genetrack bam2idx`) preserves Read 1 strand in midpoint mode. |
+| `cwpair` / `egc-genetrack pair` *(also `pipeline --cwpair-*`)* | `-m optimal`, `--weighted-mode`, `--unbiased-midpoint`, `--strict-gff3` | `-m optimal` performs connected-component exact bipartite matching (`scipy.optimize.linear_sum_assignment`) maximizing pair count and minimizing total `|cw_distance - target|` without greedy partner-stealing. `--weighted-mode` weights preview histogram bins by `min(w_val, c_val)` to prevent low-count noise from hijacking `preview_mode`. `--unbiased-midpoint` uses round-half-to-even (eliminating `-0.5 bp` floor bias on odd distances). `--strict-gff3` emits `##gff-version 3` with 1-bp closed `start == end == midpoint`. |
+| `repmatch` / `egc-genetrack repmatch` *(also `pipeline --repmatch-*`)* | `--normalization {legacy,deseq,shared}`, `--order-independent`, `--max-span <bp>`, `--missing-as-zero`, `--estimate-fdr`, `--fdr-shift <bp>`, `--strict-gff3` | `--normalization deseq` (DESeq2 median-of-ratios on shared sites with pairwise Laplacian fallback) and `shared` eliminate MNAR Winner's Curse scaling bias when replicates differ in depth. `--order-independent` uses global descending-value seeding so results are 100% invariant to CLI file order. `--max-span` bounds group genomic span (`max_mid - min_mid`) to prevent single-linkage chaining. `--missing-as-zero` includes absent replicates as `0.0` in the group median. `--estimate-fdr` estimates empirical spatial-coincidence FDR via a shifted-coordinate null pass (`--fdr-shift`, default `500 bp`). |
+| `gff2repmatch` / `egc-genetrack gff2repmatch` | `--strict-gff3` | Emits `##gff-version 3` and 1-bp closed intervals (`end == start`) when `--recenter` or `--shift-strands` is used; honors GFF col-9 `index=` summits. |
+
+Recommended modern high-accuracy ChIP-exo invocation:
+```bash
+egc-genetrack pipeline -o results_modern/ -s 5 -e 20 -F 1 \
+    --stats --max-qvalue 0.01 --strand-symmetric-ties \
+    --cwpair-method optimal --cwpair-weighted-mode --cwpair-unbiased-midpoint \
+    --repmatch-normalization deseq --repmatch-order-independent \
+    --repmatch-max-span 25 --repmatch-estimate-fdr --strict-gff3 \
+    --no-plots rep1.bam rep2.bam
+```
+
 ---
 
 ## Summary of Fixed Legacy Bugs
@@ -150,6 +172,13 @@ rm_result = match_replicates(replicates, method="closest", distance=50, num_requ
 5. **Ragged `detail.txt` on partial matches**: Columns are now strictly aligned in replicate ID order with `.` placeholders for unmatched replicates.
 6. **Flexible inputs & native GeneTrack GFF support**: Accepts explicit replicate files without requiring `S_` prefixes, parses `genetrack` GFF directly via `(start + end) // 2`, and provides `gff2repmatch` in Python.
 
+### Recent Cross-Suite Coordinate, Format & Metric Bug Fixes (Fixes 1–5)
+1. **`repmatch` `global_median_distance` metric**: Previously computed the median of `cw_distance` instead of inter-replicate positional jitter. Now computes `median(peakpeak_distance)` across all matched groups (consistent across standard, compact low-memory, and disk-spooled backends).
+2. **Asymmetric `-u`/`-d` & left-edge summit preservation (`index=`)**: `genetrack` now writes the exact summit coordinate `index=<int>` in GFF column 9, and `cwpair`, `repmatch`, and `gff2repmatch` parse `index=` when present — eliminating the `-(d - u)` bp coordinate/mode shift on asymmetric widths or `start=1` clamped peaks while preserving exact legacy odd-width rounding when `index=` is absent.
+3. **Paired-end `--read-mode midpoint` semantics**: Defaults to unstranded (`+` channel) fragment midpoints (preventing duplicate `+`/`-` calls at the same fragment dyad; opt into Read 1 strand via `--midpoint-stranded`), removes hardcoded `0x2` proper-pair filtering unless `--proper-pair` is explicitly passed, requires mapped mates (`(flag & 0x8) == 0`), and accurately computes midpoints for dove-tailed/contained fragments.
+4. **Strict 1-bp GFF3 compliance (`--strict-gff3`)**: Opt-in `--strict-gff3` across `cwpair`, `repmatch`, `gff2repmatch`, and `pipeline` emits `##gff-version 3` and standard 1-bp closed `start == end == midpoint` coordinates (default remains legacy 2-bp `[mid, mid+1]` for backward compatibility).
+5. **Zero-length BED record safety**: BED records with `end <= start` now map cleanly to 1-based `start = end = start0 + 1` across `io`, `cwpair`, and `repmatch`.
+
 ---
 
 ## Runtime Benchmarks
@@ -168,6 +197,43 @@ Measured on Apple Silicon (Python 3.12, single machine) using [`benchmarks/bench
 Reproduce locally:
 ```bash
 .venv/bin/python benchmarks/benchmark_runtime.py
+```
+
+---
+
+## Real-Data Validation (Yeast Reb1 ChIP-exo: YEP `12141` & `12467`)
+
+Validated end-to-end on real paired-end *S. cerevisiae* Reb1 ChIP-exo replicates from the Pugh Lab Yeast Epigenome Project (PSU Data Commons: `12141` = 2.34M PE reads / 1.27M R1 tags; `12467` = 9.03M PE reads / 4.82M R1 tags) against their bundled YEP ground-truth bound motifs (`Motif_1_bound.bed`: 535 / 548 sites) and ChExMix peaks (`chexmix_filtered_peaks.bed`: 719 / 929 sites) using [`benchmarks/validate_reb1.py`](benchmarks/validate_reb1.py):
+
+### End-to-End Runtime & Ground-Truth Recovery (`-s 5 -e 20 -F 5`, Direct BAM)
+
+| Pipeline Stage / Evaluation (`±25 bp` window) | Calls / Groups | Wall Time | Motif / ChExMix Recall | Precision | Median Offset |
+|---|---|---|---|---|---|
+| `12141` Direct BAM → GeneTrack → CWPair (`mode=26 bp`) | `13,492` peaks → `4,180` pairs | `0.56 s` | **98.50%** (`527/535` Motif 1) / **93.05%** (`669/719` ChExMix) | `17.42%` / `22.39%` | **`1.0 bp`** / **`2.0 bp`** |
+| `12467` Direct BAM → GeneTrack → CWPair (`mode=79 bp` unw. / `28 bp` `--weighted-mode`) | `169,903` peaks → `51,683` (`51,004` w.) pairs | `1.74 s` | `93.43%` unw. → **`100.00%`** (`548/548` Motif 1 with `--weighted-mode`) | `1.52%` (`2.67%` ChExMix) | `10.0 bp` → **`1.0 bp`** |
+| `RepMatch` (`-d 50 -r 2`, `-F 5`) | `3,983` groups (`47,897` orphans) | `0.14 s` | **97.94%** (`524/535` `12141` Motif 1) / **95.44%** (`523/548` `12467` Motif 1) | `16.72%` (`22.47%` ChExMix) | `7.0 bp` |
+| **Total End-to-End (11.38M PE reads, 2 BAMs)** | `3,983` consensus sites | **`2.47 s`** *(Peak RSS `322.5 MB`)* | **97.9%–98.5%** Motif 1 recall | — | **`1.0–2.0 bp`** *(with `--weighted-mode` / `--stats`)* |
+
+### Quantitative Validation of Bug Fixes & Statistical Upgrades on Real Reb1 Data
+
+| Validation Check (YEP Reb1 `12141` & `12467`) | Legacy / Unfiltered Baseline | Upgraded / Fixed Behavior | Observed Impact |
+|---|---|---|---|
+| **Bug Fix 1 (`global_median_distance`)** | Reported `cw_distance` median (`51.0 bp` on `-F 5`; `26 bp` on `q<=0.01`) | True inter-replicate `peakpeak_distance` jitter: **`10.0 bp`** (`-F 5`) / **`2.0 bp`** (`q<=0.01`) | Correctly measures replicate positional jitter |
+| **Bug Fix 2 (Asymmetric `-u 5 -d 20` vs `-e 20`)** | Without `index=`: `cw_distance` mode shifts **`-15 bp`** (`26 → 11 bp`) | With `index=`: exact **`26 bp`** mode (**`0 bp` shift**) & 100% same-summit midpoint parity | Eliminates asymmetric interval bias |
+| **Bug Fix 3 (PE `--read-mode midpoint`, `12141`)** | `--midpoint-stranded`: `2,101` redundant `+/-` pairs (`-F 5`), `651` (`-F 20`); `proper_pair=True` drops `682` mate-mapped tags | Unstranded default: **`0` redundant `+/-` pairs** (`10.1%` fewer strong `-F 20` peaks: `3,032 → 2,725`); recovers `+682` non-proper mate-mapped tags | Clean single-channel fragment dyad calling |
+| **Bug Fix 4 (`--strict-gff3`)** | Legacy 2-bp `[mid, mid+1]` GFF without version header | `##gff-version 3` + 1-bp closed `start == end`; **100% identical** RepMatch (`3,983` groups) | Standards-compliant GFF3 with zero drift |
+| **GeneTrack `--stats --max-qvalue 0.01` vs `-F 1`** | `-F 1`: `67,523` (`12141`) & `328,537` (`12467`) pairs; `1.20%` / `0.24%` Motif 1 precision; `33.5%` RepMatch repro (`1.08%` prec) | `q <= 0.01`: `1,190` (`12141`) & `1,920` (`12467`) pairs; **`49.41%` / `35.31%` prec** (`90.5%` / `95.4%` recall); **`70.6%` repro (`51.55%` prec)** | **41×–147× precision gain** & **2.1× reproducibility gain** |
+| **CWPair `--weighted-mode`** | Noisy `-F 1` `12467` mode hijacked to **`7 bp`**; `-F 5` `12467` mode hijacked to **`79 bp`** (`93.43%` recall, `10.0 bp` offset) | `--weighted-mode`: **`28 bp`** on both `-F 1` and `-F 5` (**`100.00%` recall**, **`1.0 bp` offset** on `12467 -F 5`) | Eliminates background-noise mode collapse |
+| **Reverse-Complement Symmetry (`12141 chr1`, `-F 1`)** | Legacy default + `cwpair mode`: `1,060` vs `1,062` pairs, `19.21%` exact midpoint parity | `--strand-symmetric-ties` + `cwpair -m optimal --unbiased-midpoint`: **`1,102` vs `1,102` pairs**, **`1,102/1,102` (`100.00%`) exact `(W,C,dist,val)` & odd-`L` midpoint parity** | **100.0% exact RC invariance** (`0` diffs; `optimal` also lifts RepMatch groups `3,983 → 4,340` & trims jitter `10 → 9 bp`) |
+| **RepMatch `--normalization deseq` / `shared` (3-rep MNAR cohort)** | True 3-way depth ratio `rep2/rep3 = 5.63×`; `legacy` estimates **`0.76×`** (**`86.4%` error** — Winner's Curse) | `deseq` & `shared` estimate **`5.56×`** (**`1.3%` error**) | **66× reduction** in MNAR scaling error |
+| **RepMatch `--order-independent` (all 6 permutations)** | Legacy produces **6 distinct outcomes** across 6 file orders (`3,968–3,999` groups) | `--order-independent`: **1 identical outcome** (`3,976` groups, **0 differences** across all 6 orders) | Exact CLI file-order invariance |
+| **RepMatch `--max-span 25` & `--missing-as-zero`** | Unlimited `-d 50` chains up to **`77 bp`** (`1,038` groups `> 25 bp`); 2-of-3 median `26.0` | `--max-span 25`: max span capped at **`25 bp`**; `--missing-as-zero`: 2-of-3 median `21.0` (3-of-3 `189.0` unchanged) | Eliminates single-linkage chaining & missing-rep inflation |
+| **RepMatch `--estimate-fdr` (`d = 10 / 25 / 50 bp`)** | Noisy `-F 1`: **`94.9% / 97.3% / 98.9%`** FDR; fixed `-F 5`: **`48.8% / 50.0% / 55.0%`** FDR | `--stats q <= 0.01`: **`0.46% / 0.68% / 0.91%`** empirical spatial FDR (`4–10` null vs `879–1,098` matched) | Quantitative spatial coincidence QC |
+
+Reproduce locally (when `data/yep_reb1/{12141,12467}` is present):
+```bash
+.venv/bin/python benchmarks/validate_reb1.py
+.venv/bin/pytest -v tests/test_reb1_validation.py
 ```
 
 ---
@@ -230,8 +296,8 @@ All three stages stay around **~0.5–1.2 GB peak RAM** even on whole-genome mam
 2. **Inclusive Summit-Exclusion Geometry**:
    - Greedy exclusion removes every lower-ranked candidate within the closed interval `[p - exclusion // 2, p + exclusion // 2]` around each accepted summit `p` (so `-e 20` excludes `±10 bp` and `-e 147` excludes `±73 bp`), matching legacy `genetrack_v2.py` exclusion geometry.
 3. **Chromosome Left-Edge Clamping, Asymmetric `-u`/`-d` Widths, and Phased Nucleosome `repmatch -d`**:
-   - Genomic coordinates are 1-based and left-clamped at the chromosome start (`start = max(1, p - neg_w)`), while peak read counts and `stddev` are computed over the exact unclipped coordinate window `[p - neg_w, p + pos_w]` (where `neg_w = up_width` and `pos_w = down_width` on `+`, swapped on `-`, defaulting to `exclusion // 2`). Note that when asymmetric `-u`/`-d` widths are used, `(start + end) // 2` shifts away from the summit `p`; use symmetric `-u`/`-d` (or `cwpair` pairing) when passing intervals directly into midpoint-based `repmatch`.
-   - In `repmatch`, multi-replicate group enlargement uses single-linkage window expansion `[min_mid - d, max_mid + d]` across replicates. For tightly phased nucleosome arrays (~147–190 bp spacing) across **6–10 biological replicates**, a wide `-d 50` window can bridge adjacent nucleosomes via intermediate-replicate chaining; prefer `-d 20` to `-d 25` (optionally with `-s 5` iterative stepping) for mammalian nucleosome cohorts.
+   - Genomic coordinates are 1-based and left-clamped at the chromosome start (`start = max(1, p - neg_w)`), while peak read counts and `stddev` are computed over the exact unclipped coordinate window `[p - neg_w, p + pos_w]` (where `neg_w = up_width` and `pos_w = down_width` on `+`, swapped on `-`, defaulting to `exclusion // 2`). `genetrack` writes the exact summit coordinate `index=<p>` in GFF column 9, and `cwpair`, `repmatch`, and `gff2repmatch` automatically use `index=` when present — preserving exact summit coordinates even with asymmetric `-u`/`-d` widths or `start = 1` clamping.
+   - In `repmatch`, multi-replicate group enlargement uses single-linkage window expansion `[min_mid - d, max_mid + d]` across replicates. For tightly phased nucleosome arrays (~147–190 bp spacing) across **6–10 biological replicates**, a wide `-d 50` window can bridge adjacent nucleosomes via intermediate-replicate chaining; prefer `-d 20` to `-d 25` (optionally with `-s 5` iterative stepping and/or `--max-span 25`) for mammalian nucleosome cohorts.
 
 ---
 

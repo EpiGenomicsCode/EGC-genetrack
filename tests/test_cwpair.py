@@ -1130,3 +1130,675 @@ def test_low_memory_500000_peaks_speed_and_ram(tmp_path: Path) -> None:
     assert stats_mem[0]["num_pairs"] == 250_000
     peak_mb = peak_bytes / (1024 * 1024)
     assert peak_mb < 60.0, f"500,000 peaks peaked at {peak_mb:.1f} MiB traced RAM (expected < 60 MiB)"
+
+
+# ---------------------------------------------------------------------------
+# 10. Summit index= Preservation, 0-Length BED, and Strict GFF3
+# ---------------------------------------------------------------------------
+
+
+def test_gff_index_summit_preservation_asymmetric_clamped_and_legacy_odd(tmp_path: Path) -> None:
+    """GFF index= preserves exact summits for asymmetric -u/-d and start=1 clamped peaks,
+    while legacy odd-width GFFs without index= retain 100% legacy center2 parity.
+    """
+    # 1) Asymmetric -u 5 -d 25 peaks WITH index= (zero -(d-u) shift!)
+    #    Watson summit 1000 -> [995, 1025] (geometric midpoint would be 1010)
+    #    Crick summit 1035  -> [1010, 1040] (geometric midpoint would be 1025; dist would shift 35 -> 15!)
+    #    Plus start=1 clamped peak: Watson summit 3 -> [1, 13] (geometric midpoint would be 7),
+    #    Crick summit 38 -> [28, 48].
+    asym_gff = tmp_path / "asym_index.gff"
+    asym_gff.write_text(
+        "chr1\tgenetrack\t.\t995\t1025\t50.0\t+\t.\tstddev=1.2;height=12.0;index=1000\n"
+        "chr1\tgenetrack\t.\t1010\t1040\t45.0\t-\t.\tstddev=1.1;height=11.0;index=1035\n"
+        "chr1\tgenetrack\t.\t1\t13\t60.0\t+\t.\tstddev=0.8;index=3\n"
+        "chr1\tgenetrack\t.\t28\t48\t55.0\t-\t.\tstddev=0.9;index=38\n",
+        encoding="utf-8",
+    )
+
+    peaks = parse_peak_file(asym_gff)
+    assert len(peaks) == 4
+    assert peaks[0].explicit_index is True
+    assert peaks[0].index == 1000
+    assert peaks[0].midpoint == 1000
+    assert peaks[0].center2 == 2000
+    assert peaks[1].midpoint == 1035
+    assert peaks[1].center2 == 2070
+    assert peaks[2].midpoint == 3
+    assert peaks[2].center2 == 6
+    assert peaks[3].midpoint == 38
+    assert peaks[3].center2 == 76
+
+    res = pair_peaks(peaks, method="mode", up_distance=50, down_distance=100)
+    assert res.preview_mode == 35
+    assert res.final_mode == 35
+    assert len(res.pairs) == 2
+    by_mid = {p.watson.index: p for p in res.pairs}
+    # Asymmetric pair: cw_distance == 35 (ZERO shift), midpoint == (2000 + 2070) // 4 == 1017
+    assert by_mid[1000].cw_distance == 35
+    assert by_mid[1000].midpoint == 1017
+    # Clamped pair: cw_distance == 35 (ZERO shift), midpoint == (6 + 76) // 4 == 20
+    assert by_mid[3].cw_distance == 35
+    assert by_mid[3].midpoint == 20
+
+    # Verify low_memory=True and low_memory=False produce byte-identical outputs
+    for method in ("mode", "closest", "largest", "optimal"):
+        st_lo = process_cwpair_file(
+            asym_gff,
+            output_dir=tmp_path / f"asym_lo_{method}",
+            method=method,
+            generate_plots=False,
+            low_memory=True,
+        )
+        st_hi = process_cwpair_file(
+            asym_gff,
+            output_dir=tmp_path / f"asym_hi_{method}",
+            method=method,
+            generate_plots=False,
+            low_memory=False,
+        )
+        _assert_cwpair_outputs_identical(st_lo, st_hi)
+        assert st_lo[0]["preview_mode"] == 35
+        assert st_lo[0]["final_mode"] == 35
+
+    # 2) Legacy odd-width GFF WITHOUT index=: 100..121 and 135..156 -> midpoint must stay 128
+    legacy_gff = tmp_path / "legacy_odd.gff"
+    legacy_gff.write_text(
+        "chr1\tgenetrack\t.\t100\t121\t30.0\t+\t.\tstddev=1.0\n"
+        "chr1\tgenetrack\t.\t135\t156\t25.0\t-\t.\tstddev=1.0\n",
+        encoding="utf-8",
+    )
+    leg_peaks = parse_peak_file(legacy_gff)
+    assert leg_peaks[0].explicit_index is False
+    assert leg_peaks[0].center2 == 221
+    assert leg_peaks[1].center2 == 291
+    res_leg = pair_peaks(leg_peaks, method="mode")
+    assert res_leg.pairs[0].cw_distance == 35
+    assert res_leg.pairs[0].midpoint == 128
+
+    _assert_cwpair_outputs_identical(
+        process_cwpair_file(
+            legacy_gff, output_dir=tmp_path / "leg_lo", generate_plots=False, low_memory=True
+        ),
+        process_cwpair_file(
+            legacy_gff, output_dir=tmp_path / "leg_hi", generate_plots=False, low_memory=False
+        ),
+    )
+
+
+def test_zero_length_bed_parsing_and_low_memory_parity(tmp_path: Path) -> None:
+    """0-length BED records (end1 <= start0) convert cleanly to 1-based [start0+1, start0+1]."""
+    bed = tmp_path / "zero_len.bed"
+    bed.write_text(
+        "chr1\t99\t99\tpeak_w\t50.0\t+\n"
+        "chr1\t134\t134\tpeak_c\t45.0\t-\n"
+        "chr2\t499\t499\tpeak_w2\t30.0\t+\n"
+        "chr2\t534\t534\tpeak_c2\t25.0\t-\n",
+        encoding="utf-8",
+    )
+
+    peaks = parse_peak_file(bed)
+    assert len(peaks) == 4
+    assert (peaks[0].start, peaks[0].end, peaks[0].midpoint, peaks[0].center2) == (100, 100, 100, 200)
+    assert (peaks[1].start, peaks[1].end, peaks[1].midpoint, peaks[1].center2) == (135, 135, 135, 270)
+
+    res = pair_peaks(peaks, method="mode")
+    assert len(res.pairs) == 2
+    assert res.pairs[0].cw_distance == 35
+    assert res.pairs[0].midpoint == 117
+    assert res.pairs[1].cw_distance == 35
+    assert res.pairs[1].midpoint == 517
+
+    _assert_cwpair_outputs_identical(
+        process_cwpair_file(
+            bed, output_dir=tmp_path / "bed0_lo", method="all", generate_plots=False, low_memory=True
+        ),
+        process_cwpair_file(
+            bed, output_dir=tmp_path / "bed0_hi", method="all", generate_plots=False, low_memory=False
+        ),
+    )
+
+
+@pytest.mark.parametrize("sort_score", ["none", "desc"])
+def test_strict_gff3_header_and_1bp_closed_coords(tmp_path: Path, sort_score: str) -> None:
+    """strict_gff3=True emits ##gff-version 3 header and start == end == midpoint."""
+    gff = tmp_path / "strict_in.gff"
+    _write_gff_peaks(gff, _toy_strand_peaks())
+
+    st_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"strict_lo_{sort_score}",
+        method="mode",
+        fmt="gff",
+        sort_score=sort_score,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=True,
+    )
+    st_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / f"strict_hi_{sort_score}",
+        method="mode",
+        fmt="gff",
+        sort_score=sort_score,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+    lines = Path(st_lo[0]["summary_file"]).read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "##gff-version 3"
+    assert len(lines) == 6  # 1 header + 5 pairs
+    for row_line in lines[1:]:
+        cols = row_line.split("\t")
+        assert len(cols) == 9
+        assert cols[3] == cols[4]  # 1-bp closed GFF3: start == end == midpoint
+
+    # Empty input with strict_gff3=True still writes ##gff-version 3 header identically
+    empty_gff = tmp_path / "empty_strict.gff"
+    empty_gff.write_text("# empty\n", encoding="utf-8")
+    e_lo = process_cwpair_file(
+        empty_gff,
+        output_dir=tmp_path / f"estrict_lo_{sort_score}",
+        sort_score=sort_score,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=True,
+    )
+    e_hi = process_cwpair_file(
+        empty_gff,
+        output_dir=tmp_path / f"estrict_hi_{sort_score}",
+        sort_score=sort_score,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(e_lo, e_hi)
+    assert Path(e_lo[0]["summary_file"]).read_text(encoding="utf-8") == "##gff-version 3\n"
+
+
+# ---------------------------------------------------------------------------
+# 11. Statistical & Algorithmic Upgrades: weighted_mode, unbiased_midpoint, optimal
+# ---------------------------------------------------------------------------
+
+
+def test_weighted_mode_recovers_high_signal_mode_under_noise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """weighted_mode=True weights preview histogram by min(w, c) so low-count noise
+    cannot hijack the true high-signal modal spacing.
+    """
+    peaks: list[CalledPeak] = []
+    # 50 low-count noise pairs at cw_distance = +10 (count=50, total weight=100.0)
+    for i in range(50):
+        base = (i + 1) * 500
+        peaks.append(_mk_peak("chr1", "+", base - 10, base + 10, 2.0))
+        peaks.append(_mk_peak("chr1", "-", base, base + 20, 2.0))  # d = +10
+
+    # 10 high-signal true binding pairs at cw_distance = +35 (count=10, total weight=1000.0)
+    for i in range(10):
+        base = 50_000 + (i + 1) * 500
+        peaks.append(_mk_peak("chr1", "+", base - 10, base + 10, 120.0))
+        peaks.append(_mk_peak("chr1", "-", base + 25, base + 45, 100.0))  # d = +35, min=100.0
+
+    # Distinguishing locus on chr2 with candidates at d=+10 and d=+35
+    peaks.append(_mk_peak("chr2", "+", 990, 1010, 80.0))   # mid=1000
+    peaks.append(_mk_peak("chr2", "-", 1000, 1020, 50.0))  # mid=1010 (d=+10)
+    peaks.append(_mk_peak("chr2", "-", 1025, 1045, 50.0))  # mid=1035 (d=+35)
+
+    res_unweighted = pair_peaks(peaks, method="mode", weighted_mode=False)
+    res_weighted = pair_peaks(peaks, method="mode", weighted_mode=True)
+
+    assert res_unweighted.preview_mode == 10
+    assert res_weighted.preview_mode == 35
+
+    chr2_unw = [p for p in res_unweighted.pairs if p.chrom == "chr2"][0]
+    chr2_w = [p for p in res_weighted.pairs if p.chrom == "chr2"][0]
+    assert chr2_unw.cw_distance == 10
+    assert chr2_w.cw_distance == 35
+
+    # Verify parity across low_memory=False, low_memory=True (Numba), and NumPy fallback
+    gff = tmp_path / "weighted.gff"
+    _write_gff_peaks(gff, peaks)
+    for binsize in (1, 10):
+        st_hi = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"wm_hi_b{binsize}",
+            method="mode",
+            binsize=binsize,
+            weighted_mode=True,
+            generate_plots=False,
+            low_memory=False,
+        )
+        st_lo = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"wm_lo_b{binsize}",
+            method="mode",
+            binsize=binsize,
+            weighted_mode=True,
+            generate_plots=False,
+            low_memory=True,
+        )
+        _assert_cwpair_outputs_identical(st_lo, st_hi)
+        assert st_lo[0]["preview_mode"] == (35 if binsize == 1 else 35.0)
+
+        monkeypatch.setattr(cwpair_mod, "_HAS_NUMBA", False)
+        st_fb = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"wm_fb_b{binsize}",
+            method="mode",
+            binsize=binsize,
+            weighted_mode=True,
+            generate_plots=False,
+            low_memory=True,
+        )
+        monkeypatch.undo()
+        _assert_cwpair_outputs_identical(st_fb, st_hi)
+
+
+def test_unbiased_midpoint_round_half_to_even_and_zero_bias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """unbiased_midpoint=True uses exact round-half-to-even of sum_c2 / 4, eliminating
+    the -0.5 bp floor bias on odd cw_distance pairs.
+    """
+    # Explicit remainder checks (r = 0, 1, 2-even-q, 2-odd-q, 3):
+    #   1) w=100, c=134 -> sum_c2 = 468 (117.00, r=0) -> 117
+    #   2) w=100..121 (c2=221), c=134..154 (c2=288) -> sum_c2 = 509 (127.25, r=1) -> 127
+    #   3) w=500, c=533 -> sum_c2 = 2066 (516.50, r=2, q=516 even) -> 516
+    #   4) w=1000, c=1035 -> sum_c2 = 4070 (1017.50, r=2, q=1017 odd) -> 1018 (legacy: 1017)
+    #   5) w=1500..1521 (c2=3021), c=1535..1555 (c2=3090) -> sum_c2 = 6111 (1527.75, r=3) -> 1528 (legacy: 1527)
+    peaks = [
+        _mk_peak("chr1", "+", 90, 110, 50.0),      # c2=200
+        _mk_peak("chr1", "-", 124, 144, 50.0),     # c2=268 -> 468/4 = 117.00
+        _mk_peak("chr2", "+", 100, 121, 50.0),     # c2=221
+        _mk_peak("chr2", "-", 134, 154, 50.0),     # c2=288 -> 509/4 = 127.25
+        _mk_peak("chr3", "+", 490, 510, 50.0),     # c2=1000
+        _mk_peak("chr3", "-", 523, 543, 50.0),     # c2=1066 -> 2066/4 = 516.50 -> 516
+        _mk_peak("chr4", "+", 990, 1010, 50.0),    # c2=2000
+        _mk_peak("chr4", "-", 1025, 1045, 50.0),   # c2=2070 -> 4070/4 = 1017.50 -> 1018
+        _mk_peak("chr5", "+", 1500, 1521, 50.0),   # c2=3021
+        _mk_peak("chr5", "-", 1535, 1555, 50.0),   # c2=3090 -> 6111/4 = 1527.75 -> 1528
+    ]
+    res_legacy = pair_peaks(peaks, method="closest", unbiased_midpoint=False)
+    res_unbiased = pair_peaks(peaks, method="closest", unbiased_midpoint=True)
+
+    mids_legacy = {p.chrom: p.midpoint for p in res_legacy.pairs}
+    mids_unbiased = {p.chrom: p.midpoint for p in res_unbiased.pairs}
+    assert mids_legacy == {"chr1": 117, "chr2": 127, "chr3": 516, "chr4": 1017, "chr5": 1527}
+    assert mids_unbiased == {"chr1": 117, "chr2": 127, "chr3": 516, "chr4": 1018, "chr5": 1528}
+
+    # Zero mean bias over 100 consecutive odd-distance (d = +35) pairs
+    run_peaks: list[CalledPeak] = []
+    for i in range(100):
+        w = 1000 + i * 201  # alternates even and odd w -> alternates even and odd q!
+        c = w + 35
+        run_peaks.append(_mk_peak("chr1", "+", w - 5, w + 5, 40.0))
+        run_peaks.append(_mk_peak("chr1", "-", c - 5, c + 5, 40.0))
+
+    r_floor = pair_peaks(run_peaks, method="mode", unbiased_midpoint=False)
+    r_even = pair_peaks(run_peaks, method="mode", unbiased_midpoint=True)
+    mean_bias_floor = sum(p.midpoint - (p.watson.midpoint + p.crick.midpoint) / 2.0 for p in r_floor.pairs) / len(r_floor.pairs)
+    mean_bias_even = sum(p.midpoint - (p.watson.midpoint + p.crick.midpoint) / 2.0 for p in r_even.pairs) / len(r_even.pairs)
+    assert mean_bias_floor == pytest.approx(-0.5)
+    assert mean_bias_even == pytest.approx(0.0)
+
+    # Low-memory parity (Numba + NumPy fallback) for all methods
+    gff = tmp_path / "unbiased.gff"
+    _write_gff_peaks(gff, peaks)
+    for method in ("mode", "closest", "largest", "optimal"):
+        st_hi = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"ub_hi_{method}",
+            method=method,
+            unbiased_midpoint=True,
+            generate_plots=False,
+            low_memory=False,
+        )
+        st_lo = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"ub_lo_{method}",
+            method=method,
+            unbiased_midpoint=True,
+            generate_plots=False,
+            low_memory=True,
+        )
+        _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+        monkeypatch.setattr(cwpair_mod, "_HAS_NUMBA", False)
+        st_fb = process_cwpair_file(
+            gff,
+            output_dir=tmp_path / f"ub_fb_{method}",
+            method=method,
+            unbiased_midpoint=True,
+            generate_plots=False,
+            low_memory=True,
+        )
+        monkeypatch.undo()
+        _assert_cwpair_outputs_identical(st_fb, st_hi)
+
+
+def test_optimal_method_eliminates_greedy_partner_stealing() -> None:
+    """method='optimal' resolves both cardinality and total-error greedy partner-stealing."""
+    # Case 1: Cardinality stealing (u=10, d=50, mode=+35).
+    # Background anchors set preview_mode = +35.
+    # At chr2:
+    #   W1=100 (val=100, stronger), W2=120 (val=50, weaker)
+    #   C2=105 (val=50): valid ONLY for W1 (d=+5), invalid for W2 (d=-15 < -10)
+    #   C1=135 (val=50): valid for BOTH W1 (d=+35) and W2 (d=+15)
+    # Greedy 'mode' lets W1 steal C1 -> only 1 pair on chr2 (2 orphans).
+    # 'optimal' pairs (W1, C2) and (W2, C1) -> 2 pairs on chr2 (0 orphans)!
+    anchors = []
+    for i in range(5):
+        base = (i + 1) * 500
+        anchors.append(_mk_peak("chr1", "+", base - 5, base + 5, 50.0))
+        anchors.append(_mk_peak("chr1", "-", base + 30, base + 40, 50.0))  # d=+35
+
+    peaks_card = anchors + [
+        _mk_peak("chr2", "+", 95, 105, 100.0),   # W1=100
+        _mk_peak("chr2", "+", 115, 125, 50.0),  # W2=120
+        _mk_peak("chr2", "-", 100, 110, 50.0),  # C2=105
+        _mk_peak("chr2", "-", 130, 140, 50.0),  # C1=135
+    ]
+    res_greedy = pair_peaks(peaks_card, method="mode", up_distance=10, down_distance=50)
+    res_opt = pair_peaks(peaks_card, method="optimal", up_distance=10, down_distance=50)
+
+    chr2_greedy = [p for p in res_greedy.pairs if p.chrom == "chr2"]
+    chr2_opt = [p for p in res_opt.pairs if p.chrom == "chr2"]
+    assert len(chr2_greedy) == 1
+    assert len([o for o in res_greedy.orphans if o.chrom == "chr2"]) == 2
+    assert len(chr2_opt) == 2
+    assert len([o for o in res_opt.orphans if o.chrom == "chr2"]) == 0
+    assert {(p.watson.midpoint, p.crick.midpoint) for p in chr2_opt} == {(100, 105), (120, 135)}
+
+    # Case 2: Total distance-error stealing (u=50, d=100, mode=+35).
+    # W1=100 (val=100), W2=130 (val=50), C1=136 (val=50), C2=128 (val=50)
+    # Greedy: (W1, C1) d=36 err=1 + (W2, C2) d=-2 err=37 -> total err = 38.
+    # Optimal: (W1, C2) d=28 err=7 + (W2, C1) d=6 err=29 -> total err = 36!
+    peaks_err = anchors + [
+        _mk_peak("chr2", "+", 95, 105, 100.0),   # W1=100
+        _mk_peak("chr2", "+", 125, 135, 50.0),  # W2=130
+        _mk_peak("chr2", "-", 123, 133, 50.0),  # C2=128
+        _mk_peak("chr2", "-", 131, 141, 50.0),  # C1=136
+    ]
+    res_g_err = pair_peaks(peaks_err, method="mode", up_distance=50, down_distance=100)
+    res_o_err = pair_peaks(peaks_err, method="optimal", up_distance=50, down_distance=100)
+    chr2_g_err = [p for p in res_g_err.pairs if p.chrom == "chr2"]
+    chr2_o_err = [p for p in res_o_err.pairs if p.chrom == "chr2"]
+    assert sum(abs(p.cw_distance - 35) for p in chr2_g_err) == 38
+    assert sum(abs(p.cw_distance - 35) for p in chr2_o_err) == 36
+    assert {(p.watson.midpoint, p.crick.midpoint) for p in chr2_o_err} == {(100, 128), (130, 136)}
+
+
+def test_optimal_method_exact_reverse_complement_invariance_and_parity(tmp_path: Path) -> None:
+    """method='optimal' + unbiased_midpoint=True is 100% invariant under reverse-complementing
+    a chromosome, and maintains 100% parity between low_memory=True and low_memory=False.
+    """
+    chrom_len = 10_001  # L + 1 = 10_002 (even) -> half-to-even midpoint is strictly exact under x -> L+1-x
+
+    def _revcomp_peak(p: CalledPeak) -> CalledPeak:
+        new_strand = "-" if p.strand == "+" else "+"
+        new_start = chrom_len + 1 - p.end
+        new_end = chrom_len + 1 - p.start
+        new_index = chrom_len + 1 - p.index
+        return CalledPeak(
+            chrom=p.chrom,
+            strand=new_strand,
+            index=new_index,
+            start=new_start,
+            end=new_end,
+            value=p.value,
+            explicit_index=p.explicit_index,
+        )
+
+    peaks: list[CalledPeak] = [
+        # Leading orphan Crick & orphan Watson
+        _mk_peak("chr1", "-", 45, 55, 12.0),
+        _mk_peak("chr1", "+", 295, 305, 14.0),
+        # Clean 1x1 anchor pairs at d = +35 (odd distance!) and d = +36 (even distance)
+        _mk_peak("chr1", "+", 995, 1005, 80.0),
+        _mk_peak("chr1", "-", 1030, 1040, 75.0),  # d=+35
+        _mk_peak("chr1", "+", 1495, 1505, 82.0),
+        _mk_peak("chr1", "-", 1530, 1540, 78.0),  # d=+35
+        _mk_peak("chr1", "+", 1995, 2005, 84.0),
+        _mk_peak("chr1", "-", 2030, 2040, 76.0),  # d=+35
+        _mk_peak("chr1", "+", 2495, 2505, 60.0),
+        _mk_peak("chr1", "-", 2531, 2541, 62.0),  # d=+36
+        # 1x3 component (including exact error & value tie broken symmetrically by d)
+        _mk_peak("chr1", "+", 3495, 3505, 70.0),  # W=3500
+        _mk_peak("chr1", "-", 3525, 3535, 40.0),  # C=3530 (d=30, err=5)
+        _mk_peak("chr1", "-", 3535, 3545, 40.0),  # C=3540 (d=40, err=5, tie!)
+        _mk_peak("chr1", "-", 3565, 3575, 90.0),  # C=3570 (d=70, err=35)
+        # 3x1 component
+        _mk_peak("chr1", "+", 4465, 4475, 95.0),  # W=4470 (d=65)
+        _mk_peak("chr1", "+", 4495, 4505, 50.0),  # W=4500 (d=35, err=0)
+        _mk_peak("chr1", "+", 4510, 4520, 85.0),  # W=4515 (d=20, err=15)
+        _mk_peak("chr1", "-", 4530, 4540, 65.0),  # C=4535
+        # Dense 3x2 asymmetric cluster (breaks greedy revcomp symmetry, invariant under optimal!)
+        _mk_peak("chr1", "+", 5995, 6005, 110.0),  # W=6000
+        _mk_peak("chr1", "+", 6015, 6025, 45.0),   # W=6020
+        _mk_peak("chr1", "+", 6045, 6055, 30.0),   # W=6050
+        _mk_peak("chr1", "-", 6030, 6040, 55.0),   # C=6035
+        _mk_peak("chr1", "-", 6053, 6063, 95.0),   # C=6058
+        # Dense 2x3 asymmetric cluster
+        _mk_peak("chr1", "+", 7495, 7505, 90.0),   # W=7500
+        _mk_peak("chr1", "+", 7520, 7530, 60.0),   # W=7525
+        _mk_peak("chr1", "-", 7523, 7533, 50.0),   # C=7528
+        _mk_peak("chr1", "-", 7536, 7546, 85.0),   # C=7541
+        _mk_peak("chr1", "-", 7557, 7567, 70.0),   # C=7562
+        # Trailing orphan Watson
+        _mk_peak("chr1", "+", 9500, 9510, 19.0),
+    ]
+    rev_peaks = [_revcomp_peak(p) for p in peaks]
+
+    res_fwd = pair_peaks(
+        peaks,
+        method="optimal",
+        up_distance=50,
+        down_distance=100,
+        weighted_mode=True,
+        unbiased_midpoint=True,
+    )
+    res_rev = pair_peaks(
+        rev_peaks,
+        method="optimal",
+        up_distance=50,
+        down_distance=100,
+        weighted_mode=True,
+        unbiased_midpoint=True,
+    )
+
+    assert res_fwd.preview_mode == res_rev.preview_mode == 35
+    assert res_fwd.final_mode == res_rev.final_mode
+    assert len(res_fwd.pairs) == len(res_rev.pairs)
+    assert len(res_fwd.orphans) == len(res_rev.orphans)
+
+    fwd_sig = sorted((p.midpoint, p.cw_distance, p.value) for p in res_fwd.pairs)
+    rev_sig_mapped = sorted(
+        (chrom_len + 1 - p.midpoint, p.cw_distance, p.value) for p in res_rev.pairs
+    )
+    assert fwd_sig == rev_sig_mapped
+
+    fwd_edges = sorted((p.watson.midpoint, p.crick.midpoint) for p in res_fwd.pairs)
+    rev_edges_mapped = sorted(
+        (chrom_len + 1 - p.crick.midpoint, chrom_len + 1 - p.watson.midpoint)
+        for p in res_rev.pairs
+    )
+    assert fwd_edges == rev_edges_mapped
+
+    fwd_orphans = sorted((o.strand, o.midpoint, o.value) for o in res_fwd.orphans)
+    rev_orphans_mapped = sorted(
+        (("-" if o.strand == "+" else "+"), chrom_len + 1 - o.midpoint, o.value)
+        for o in res_rev.orphans
+    )
+    assert fwd_orphans == rev_orphans_mapped
+
+    # Verify 100% low_memory=True vs low_memory=False parity for method="optimal"
+    gff = tmp_path / "optimal_parity.gff"
+    _write_gff_peaks(gff, peaks)
+    for fmt in ("gff", "txt"):
+        for sort_score in ("none", "desc"):
+            st_lo = process_cwpair_file(
+                gff,
+                output_dir=tmp_path / f"opt_lo_{fmt}_{sort_score}",
+                method="optimal",
+                fmt=fmt,
+                sort_score=sort_score,
+                strict_gff3=(fmt == "gff"),
+                weighted_mode=True,
+                unbiased_midpoint=True,
+                generate_plots=False,
+                low_memory=True,
+            )
+            st_hi = process_cwpair_file(
+                gff,
+                output_dir=tmp_path / f"opt_hi_{fmt}_{sort_score}",
+                method="optimal",
+                fmt=fmt,
+                sort_score=sort_score,
+                strict_gff3=(fmt == "gff"),
+                weighted_mode=True,
+                unbiased_midpoint=True,
+                generate_plots=False,
+                low_memory=False,
+            )
+            _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+
+def test_optimal_method_l1_degenerate_and_tie_rc_invariance(tmp_path: Path) -> None:
+    """method='optimal' breaks L1-degenerate >=2x2 crossing, balance, and signed-d ties RC-invariantly."""
+    chrom_len = 20_001  # L + 1 even -> exact round-half-to-even midpoint under RC
+
+    def _revcomp_peak(p: CalledPeak) -> CalledPeak:
+        return CalledPeak(
+            chrom=p.chrom,
+            strand="-" if p.strand == "+" else "+",
+            index=chrom_len + 1 - p.index,
+            start=chrom_len + 1 - p.end,
+            end=chrom_len + 1 - p.start,
+            value=p.value,
+            explicit_index=p.explicit_index,
+        )
+
+    # Anchors to lock preview_mode = 25
+    peaks: list[CalledPeak] = []
+    for i in range(8):
+        base = 500 + i * 500
+        peaks.append(_mk_peak("chr1", "+", base - 5, base + 5, 50.0))
+        peaks.append(_mk_peak("chr1", "-", base + 20, base + 30, 50.0))  # d=+25
+
+    # 1) L1-degenerate 2x2 component (modeled directly on Reb1 12141 chr1):
+    #    W = (5016, 5039), C = (5065, 5083), target = 25:
+    #    - Non-crossing (5016, 5065) d=49 err=24 + (5039, 5083) d=44 err=19 -> L1=43, L2=937
+    #    - Crossing     (5016, 5083) d=67 err=42 + (5039, 5065) d=26 err=1  -> L1=43, L2=1765
+    #    Strictly convex L2 tier uniquely selects non-crossing {(5016, 5065), (5039, 5083)}.
+    peaks.extend(
+        [
+            _mk_peak("chr1", "+", 5011, 5021, 18.0),  # W=5016
+            _mk_peak("chr1", "+", 5034, 5044, 23.0),  # W=5039
+            _mk_peak("chr1", "-", 5060, 5070, 7.0),   # C=5065
+            _mk_peak("chr1", "-", 5078, 5088, 6.0),   # C=5083
+        ]
+    )
+
+    # 2) Equal-value L1-degenerate 2x2 component (both W=2.0, both C=3.0):
+    #    W = (7002, 7015), C = (7071, 7088), target = 25 -> all d > 25, L1=92 for both matchings:
+    #    - Non-crossing (7002, 7071) d=69 err=44 + (7015, 7088) d=73 err=48 -> L2=4240
+    #    - Crossing     (7002, 7088) d=86 err=61 + (7015, 7071) d=56 err=31 -> L2=4682
+    peaks.extend(
+        [
+            _mk_peak("chr1", "+", 6997, 7007, 2.0),  # W=7002
+            _mk_peak("chr1", "+", 7010, 7020, 2.0),  # W=7015
+            _mk_peak("chr1", "-", 7066, 7076, 3.0),  # C=7071
+            _mk_peak("chr1", "-", 7083, 7093, 3.0),  # C=7088
+        ]
+    )
+
+    # 3) 2x3 component tied on cardinality, L1=10, val_sum=60, AND L2=50,
+    #    broken RC-invariantly by strand balance |w_val - c_val| (beats smaller sum_d!):
+    #    W = (10000 v=20, 10010 v=10), C = (10020 v=10, 10030 v=20, 10040 v=10)
+    #    - {C1, C2}: d=(20, 20) err=(5,5) val=60 L2=50 bal=10+10=20 sum_d=40
+    #    - {C2, C3}: d=(30, 30) err=(5,5) val=60 L2=50 bal=0+0=0   sum_d=60 (wins on fwd & RC!)
+    #    - {C1, C3}: val=50 < 60
+    peaks.extend(
+        [
+            _mk_peak("chr1", "+", 9995, 10005, 20.0),   # W=10000
+            _mk_peak("chr1", "+", 10005, 10015, 10.0),  # W=10010
+            _mk_peak("chr1", "-", 10015, 10025, 10.0),  # C=10020
+            _mk_peak("chr1", "-", 10025, 10035, 20.0),  # C=10030
+            _mk_peak("chr1", "-", 10035, 10045, 10.0),  # C=10040
+        ]
+    )
+
+    # 4) 2x3 component tied on cardinality, L1, val_sum, L2, AND balance,
+    #    broken RC-invariantly by smaller signed d (target=25 -> d=15 beats d=35):
+    #    W = (14000 v=10, 14010 v=10), C = (14015 v=10, 14025 v=10, 14045 v=10)
+    #    - (14000,14015) d=15 err=10 + (14010,14025) d=15 err=10 -> L1=20, L2=200, sum_d=30
+    #    - (14000,14025) d=25 err=0  + (14010,14045) d=35 err=10 -> wait make symmetric around 25:
+    #    Use W=(14000, 14020) v=10, C=(14015, 14035, 14055) v=10:
+    #    - {C1, C2}: (14000,14015) d=15 err=10 + (14020,14035) d=15 err=10 -> L1=20, L2=200, sum_d=30
+    #    - {C2, C3}: (14000,14035) d=35 err=10 + (14020,14055) d=35 err=10 -> L1=20, L2=200, sum_d=70
+    peaks.extend(
+        [
+            _mk_peak("chr1", "+", 13995, 14005, 10.0),  # W=14000
+            _mk_peak("chr1", "+", 14015, 14025, 10.0),  # W=14020
+            _mk_peak("chr1", "-", 14010, 14020, 10.0),  # C=14015
+            _mk_peak("chr1", "-", 14030, 14040, 10.0),  # C=14035
+            _mk_peak("chr1", "-", 14050, 14060, 10.0),  # C=14055
+        ]
+    )
+
+    rev_peaks = [_revcomp_peak(p) for p in peaks]
+    res_f = pair_peaks(
+        peaks, method="optimal", up_distance=50, down_distance=100, unbiased_midpoint=True
+    )
+    res_r = pair_peaks(
+        rev_peaks, method="optimal", up_distance=50, down_distance=100, unbiased_midpoint=True
+    )
+
+    assert res_f.preview_mode == res_r.preview_mode == 25
+    assert res_f.final_mode == res_r.final_mode
+
+    edges_f = {(p.watson.midpoint, p.crick.midpoint) for p in res_f.pairs}
+    edges_r_mapped = {
+        (chrom_len + 1 - p.crick.midpoint, chrom_len + 1 - p.watson.midpoint)
+        for p in res_r.pairs
+    }
+    assert edges_f == edges_r_mapped
+
+    # Verify exact expected non-crossing / balanced / smaller-d selections
+    assert {(5016, 5065), (5039, 5083)}.issubset(edges_f)
+    assert {(7002, 7071), (7015, 7088)}.issubset(edges_f)
+    assert {(10000, 10030), (10010, 10040)}.issubset(edges_f)
+    assert {(14000, 14015), (14020, 14035)}.issubset(edges_f)
+
+    sig_f = sorted((p.midpoint, p.cw_distance, p.value) for p in res_f.pairs)
+    sig_r_mapped = sorted(
+        (chrom_len + 1 - p.midpoint, p.cw_distance, p.value) for p in res_r.pairs
+    )
+    assert sig_f == sig_r_mapped
+
+    # Verify low_memory=True vs low_memory=False byte-identical parity
+    gff = tmp_path / "l1_degen.gff"
+    _write_gff_peaks(gff, peaks)
+    st_lo = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "degen_lo",
+        method="optimal",
+        fmt="gff",
+        unbiased_midpoint=True,
+        generate_plots=False,
+        low_memory=True,
+    )
+    st_hi = process_cwpair_file(
+        gff,
+        output_dir=tmp_path / "degen_hi",
+        method="optimal",
+        fmt="gff",
+        unbiased_midpoint=True,
+        generate_plots=False,
+        low_memory=False,
+    )
+    _assert_cwpair_outputs_identical(st_lo, st_hi)
+
+

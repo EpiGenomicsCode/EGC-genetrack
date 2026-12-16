@@ -51,6 +51,7 @@ _READ_MODE_MAP = {
     "read2": 1,
     "all": 2,
     "midpoint": 3,
+    "midpoint-stranded": 4,
 }
 
 _CHUNK_NUM_RE = re.compile(r"(\d+)")
@@ -320,8 +321,8 @@ def _scan_bam_records_python(
             n_cigar_op,
             flag,
             _l_seq,
-            _next_ref_id,
-            _next_pos,
+            next_ref_id,
+            pnext,
             tlen,
         ) = unpack_core(mv, rec_start)
 
@@ -397,12 +398,16 @@ def _scan_bam_records_python(
                     continue
                 coord = pos + ref_len
                 strand = 1
-        else:  # midpoint
-            if not is_paired or (flag & 0x2) == 0 or (flag & 0x40) == 0 or tlen == 0:
+        else:  # midpoint (3 = unstranded dyads, 4 = stranded by Read 1 0x10)
+            if not is_paired or (flag & 0x8) != 0 or (flag & 0x40) == 0 or tlen == 0:
                 continue
-            if tlen > 0:
+            if next_ref_id == ref_id and pnext >= 0:
+                left1 = (pos if pos <= pnext else pnext) + 1
+                coord = (left1 * 2 + abs_tlen - 1) // 2
+            elif next_ref_id >= 0 and next_ref_id != ref_id:
+                continue
+            elif tlen > 0:
                 coord = ((pos + 1) * 2 + tlen - 1) // 2
-                strand = 0
             else:
                 cigar_off = rec_start + 32 + l_read_name
                 ref_len = 0
@@ -414,7 +419,7 @@ def _scan_bam_records_python(
                     continue
                 end1 = pos + ref_len
                 coord = (end1 * 2 + tlen + 1) // 2
-                strand = 1
+            strand = (1 if is_rev else 0) if read_mode_id == 4 else 0
 
         if shift != 0:
             if strand == 0:
@@ -598,17 +603,24 @@ if _HAS_NUMBA:
                         continue
                     coord = pos + ref_len
                     strand = 1
-            else:  # midpoint
+            else:  # midpoint (3 = unstranded dyads, 4 = stranded by Read 1 0x10)
                 if (
                     (not is_paired)
-                    or ((flag & 0x2) == 0)
+                    or ((flag & 0x8) != 0)
                     or ((flag & 0x40) == 0)
                     or (tlen == 0)
                 ):
                     continue
-                if tlen > 0:
+                next_ref_id = _read_i32_le(buf, rec_start + 20)
+                pnext = _read_i32_le(buf, rec_start + 24)
+                if next_ref_id == ref_id and pnext >= 0:
+                    left1 = (pos if pos <= pnext else pnext) + 1
+                    abs_tlen_m = -tlen if tlen < 0 else tlen
+                    coord = (left1 * 2 + abs_tlen_m - 1) // 2
+                elif next_ref_id >= 0 and next_ref_id != ref_id:
+                    continue
+                elif tlen > 0:
                     coord = ((pos + 1) * 2 + tlen - 1) // 2
-                    strand = 0
                 else:
                     l_read_name = int(buf[rec_start + 8])
                     n_cigar_op = _read_u16_le(buf, rec_start + 12)
@@ -622,7 +634,7 @@ if _HAS_NUMBA:
                         continue
                     end1 = pos + ref_len
                     coord = (end1 * 2 + tlen + 1) // 2
-                    strand = 1
+                strand = (1 if is_rev else 0) if read_mode_id == 4 else 0
 
             if shift != 0:
                 if strand == 0:
@@ -1427,15 +1439,23 @@ def _iter_bam_pysam(
                         continue
                     coord, strand = pos + ref_len, 1
             else:
-                if not is_paired or (flag & 0x2) == 0 or (flag & 0x40) == 0 or tlen == 0:
+                if not is_paired or (flag & 0x8) != 0 or (flag & 0x40) == 0 or tlen == 0:
                     continue
-                if tlen > 0:
-                    coord, strand = ((pos + 1) * 2 + tlen - 1) // 2, 0
+                next_ref_id = read.next_reference_id
+                pnext = read.next_reference_start
+                if next_ref_id == ref_id and pnext >= 0:
+                    left1 = (pos if pos <= pnext else pnext) + 1
+                    coord = (left1 * 2 + abs_tlen - 1) // 2
+                elif next_ref_id >= 0 and next_ref_id != ref_id:
+                    continue
+                elif tlen > 0:
+                    coord = ((pos + 1) * 2 + tlen - 1) // 2
                 else:
                     ref_len = read.reference_length or 0
                     if ref_len <= 0:
                         continue
-                    coord, strand = ((pos + ref_len) * 2 + tlen + 1) // 2, 1
+                    coord = ((pos + ref_len) * 2 + tlen + 1) // 2
+                strand = (1 if is_rev else 0) if read_mode_id == 4 else 0
 
             if shift != 0:
                 coord = coord + shift if strand == 0 else coord - shift
@@ -1627,15 +1647,26 @@ def _iter_sam_text(
                         continue
                     coord, strand = pos0 + rlen, 1
             else:
-                if not is_paired or (flag & 0x2) == 0 or (flag & 0x40) == 0 or tlen == 0:
+                if not is_paired or (flag & 0x8) != 0 or (flag & 0x40) == 0 or tlen == 0:
                     continue
-                if tlen > 0:
-                    coord, strand = (pos1 * 2 + tlen - 1) // 2, 0
+                rnext = parts[6]
+                pnext1 = _parse_int_or_none(parts[7])
+                pnext0 = (pnext1 - 1) if (pnext1 is not None and pnext1 > 0) else -1
+                same_ref = rnext == "=" or rnext == rname
+                diff_ref = rnext != "*" and not same_ref
+                if same_ref and pnext0 >= 0:
+                    left1 = (pos0 if pos0 <= pnext0 else pnext0) + 1
+                    coord = (left1 * 2 + abs_tlen - 1) // 2
+                elif diff_ref:
+                    continue
+                elif tlen > 0:
+                    coord = (pos1 * 2 + tlen - 1) // 2
                 else:
                     rlen = _cigar_ref_len(parts[5])
                     if rlen <= 0:
                         continue
-                    coord, strand = ((pos0 + rlen) * 2 + tlen + 1) // 2, 1
+                    coord = ((pos0 + rlen) * 2 + tlen + 1) // 2
+                strand = (1 if is_rev else 0) if read_mode_id == 4 else 0
 
             if shift != 0:
                 coord = coord + shift if strand == 0 else coord - shift
@@ -1691,6 +1722,7 @@ def iter_bam_chromosomes(
     path: str | Path,
     *,
     read_mode: str = "read1",
+    midpoint_stranded: bool = False,
     min_mapq: int = 0,
     filter_duplicates: bool = True,
     proper_pair: bool = False,
@@ -1716,6 +1748,8 @@ def iter_bam_chromosomes(
         raise FileNotFoundError(f"Alignment file not found: {p}")
 
     read_mode_id = _READ_MODE_MAP[read_mode]
+    if read_mode_id == 3 and midpoint_stranded:
+        read_mode_id = 4
     reject_flags = _BASE_REJECT_FLAGS | (_DUP_FLAG if filter_duplicates else 0)
     min_ins = -1 if min_insert is None else int(min_insert)
     max_ins = -1 if max_insert is None else int(max_insert)
@@ -2201,6 +2235,8 @@ def _iter_bed_reads_chromosomes(
 
 def iter_reads_chromosomes(
     path: str | Path,
+    *,
+    midpoint_stranded: bool = False,
     **bam_kwargs,
 ) -> Iterator[ChromosomeReads]:
     """Auto-detect alignment or read-count file format and stream `ChromosomeReads`.
@@ -2215,7 +2251,9 @@ def iter_reads_chromosomes(
 
     raw_suffix = p.suffix.lower()
     if raw_suffix in (".bam", ".cram", ".sam"):
-        yield from iter_bam_chromosomes(p, **bam_kwargs)
+        yield from iter_bam_chromosomes(
+            p, midpoint_stranded=midpoint_stranded, **bam_kwargs
+        )
         return
 
     eff_suffix = _effective_suffix(p)
@@ -2243,7 +2281,9 @@ def iter_reads_chromosomes(
             with p.open("rb") as fh:
                 first_chunk = next(_iter_bgzf_chunks(fh, batch_target_bytes=65536), b"")
             if first_chunk[:4] == b"BAM\x01":
-                yield from iter_bam_chromosomes(p, **bam_kwargs)
+                yield from iter_bam_chromosomes(
+                    p, midpoint_stranded=midpoint_stranded, **bam_kwargs
+                )
                 return
         except Exception:
             pass
@@ -2471,6 +2511,32 @@ def _parse_gff_attrs(attr_str: str) -> dict[str, str]:
     return attrs
 
 
+def _parse_nonneg_float(tok: str) -> float:
+    s = tok.strip()
+    if not s or s == ".":
+        return -1.0
+    try:
+        val = float(s)
+    except ValueError:
+        return -1.0
+    return val if val >= 0.0 else -1.0
+
+
+def _format_gff_attrs(
+    sd: float,
+    h: float,
+    ix: int,
+    pv: float = -1.0,
+    qv: float = -1.0,
+) -> str:
+    base = f"stddev={sd:.6f};height={h:.6f};index={ix}"
+    if pv >= 0.0:
+        if qv >= 0.0:
+            return f"{base};pvalue={pv:.4f};qvalue={qv:.4f}"
+        return f"{base};pvalue={pv:.4f}"
+    return base
+
+
 def read_called_peaks(path: str | Path) -> list[CalledPeak]:
     """Read called peaks from GFF/GFF3, BED, narrowPeak, or TXT (plain or `.gz`)."""
     p = Path(path)
@@ -2499,13 +2565,20 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                 end1 = _parse_int_or_none(parts[2])
                 if start0 is None or end1 is None:
                     continue
-                start1 = start0 + 1
+                if end1 <= start0:
+                    start1 = start0 + 1
+                    end1 = start0 + 1
+                else:
+                    start1 = start0 + 1
                 strand = parts[5] if len(parts) >= 6 else "."
                 val = float(parts[6]) if len(parts) >= 7 and parts[6] != "." else float(parts[4])
+                pval = _parse_nonneg_float(parts[7]) if len(parts) >= 8 else -1.0
+                qval = _parse_nonneg_float(parts[8]) if len(parts) >= 9 else -1.0
                 offset = _parse_int_or_none(parts[9]) if len(parts) >= 10 else None
+                has_explicit = offset is not None and offset >= 0
                 index = (
                     (start0 + offset + 1)
-                    if (offset is not None and offset >= 0)
+                    if has_explicit
                     else (start1 + end1) // 2
                 )
                 peaks.append(
@@ -2516,6 +2589,9 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                         start=start1,
                         end=end1,
                         value=val,
+                        explicit_index=has_explicit,
+                        neg_log10_pvalue=pval,
+                        neg_log10_qvalue=qval,
                     )
                 )
             elif eff in (".bed", ".bed6"):
@@ -2523,14 +2599,20 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                 end1 = _parse_int_or_none(parts[2])
                 if start0 is None or end1 is None:
                     continue
-                start1 = start0 + 1
+                if end1 <= start0:
+                    start1 = start0 + 1
+                    end1 = start0 + 1
+                    index = start0 + 1
+                else:
+                    start1 = start0 + 1
+                    index = (start1 + end1) // 2
                 val = float(parts[4]) if parts[4] != "." else 0.0
                 strand = parts[5] if len(parts) >= 6 else "."
                 peaks.append(
                     CalledPeak(
                         chrom=parts[0],
                         strand=strand,
-                        index=(start1 + end1) // 2,
+                        index=index,
                         start=start1,
                         end=end1,
                         value=val,
@@ -2546,11 +2628,13 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                 attrs = _parse_gff_attrs(parts[8])
                 stddev = float(attrs["stddev"]) if "stddev" in attrs else 0.0
                 height = float(attrs["height"]) if "height" in attrs else 0.0
-                index = (
-                    int(attrs["index"])
-                    if "index" in attrs and _parse_int_or_none(attrs["index"]) is not None
-                    else (start1 + end1) // 2
+                parsed_index = (
+                    _parse_int_or_none(attrs["index"]) if "index" in attrs else None
                 )
+                has_explicit = parsed_index is not None
+                index = parsed_index if has_explicit else (start1 + end1) // 2
+                pval = _parse_nonneg_float(attrs["pvalue"]) if "pvalue" in attrs else -1.0
+                qval = _parse_nonneg_float(attrs["qvalue"]) if "qvalue" in attrs else -1.0
                 peaks.append(
                     CalledPeak(
                         chrom=parts[0],
@@ -2561,6 +2645,9 @@ def read_called_peaks(path: str | Path) -> list[CalledPeak]:
                         value=val,
                         stddev=stddev,
                         height=height,
+                        explicit_index=has_explicit,
+                        neg_log10_pvalue=pval,
+                        neg_log10_qvalue=qval,
                     )
                 )
             else:
@@ -2643,7 +2730,8 @@ class PeakStreamWriter:
             for i in range(0, n, step):
                 fh.writelines(
                     f"{p.chrom}\tgenetrack\t.\t{p.start}\t{p.end}\t{_format_score(p.value)}"
-                    f"\t{p.strand}\t.\tstddev={p.stddev:.6f};height={p.height:.6f}\n"
+                    f"\t{p.strand}\t.\t"
+                    f"{_format_gff_attrs(p.stddev, p.height, p.index, p.neg_log10_pvalue, p.neg_log10_qvalue)}\n"
                     for p in peaks[i : i + step]
                 )
         elif fmt == "txt":
@@ -2666,7 +2754,10 @@ class PeakStreamWriter:
                 fh.writelines(
                     f"{p.chrom}\t{max(0, p.start - 1)}\t{p.end}\tpeak_{idx_i}\t"
                     f"{min(1000, max(0, int(round(p.value))))}\t{p.strand}\t"
-                    f"{p.value:.6g}\t-1\t-1\t{max(0, (p.index - 1) - max(0, p.start - 1))}\n"
+                    f"{p.value:.6g}\t"
+                    f"{f'{p.neg_log10_pvalue:.4f}' if p.neg_log10_pvalue >= 0.0 else '-1'}\t"
+                    f"{f'{p.neg_log10_qvalue:.4f}' if p.neg_log10_qvalue >= 0.0 else '-1'}\t"
+                    f"{max(0, (p.index - 1) - max(0, p.start - 1))}\n"
                     for idx_i, p in enumerate(chunk, start=base_idx + i)
                 )
 
@@ -2683,6 +2774,9 @@ class PeakStreamWriter:
         values: NDArray[np.float64],
         stddevs: NDArray[np.float64],
         heights: NDArray[np.float64],
+        *,
+        neg_log10_pvalues: NDArray[np.float64] | None = None,
+        neg_log10_qvalues: NDArray[np.float64] | None = None,
     ) -> int:
         if self._fh is None:
             raise RuntimeError("PeakStreamWriter must be used as an open context manager")
@@ -2708,27 +2802,60 @@ class PeakStreamWriter:
             return [str(s) for s in strand_codes_or_str[i:j]]  # type: ignore[index]
 
         if fmt == "gff":
+            has_pvals = neg_log10_pvalues is not None
+            has_qvals = neg_log10_qvalues is not None
             for i in range(0, n, step):
                 j = min(n, i + step)
+                idx_l = indices[i:j].tolist()
                 st_l = starts[i:j].tolist()
                 en_l = ends[i:j].tolist()
                 val_l = values[i:j].tolist()
                 sd_l = stddevs[i:j].tolist()
                 h_l = heights[i:j].tolist()
-                if is_const_strand:
-                    s_const = strand_codes_or_str
-                    fh.writelines(
-                        f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                        f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f}\n"
-                        for st, en, val, sd, h in zip(st_l, en_l, val_l, sd_l, h_l)
-                    )
+                if not has_pvals:
+                    if is_const_strand:
+                        s_const = strand_codes_or_str
+                        fh.writelines(
+                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                            f"\t{s_const}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
+                            for ix, st, en, val, sd, h in zip(
+                                idx_l, st_l, en_l, val_l, sd_l, h_l
+                            )
+                        )
+                    else:
+                        str_l = _strand_slice(i, j)
+                        fh.writelines(
+                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                            f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f};index={ix}\n"
+                            for ix, st, en, val, s, sd, h in zip(
+                                idx_l, st_l, en_l, val_l, str_l, sd_l, h_l
+                            )
+                        )
                 else:
-                    str_l = _strand_slice(i, j)
-                    fh.writelines(
-                        f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
-                        f"\t{s}\t.\tstddev={sd:.6f};height={h:.6f}\n"
-                        for st, en, val, s, sd, h in zip(st_l, en_l, val_l, str_l, sd_l, h_l)
+                    pv_l = neg_log10_pvalues[i:j].tolist()  # type: ignore[index]
+                    qv_l = (
+                        neg_log10_qvalues[i:j].tolist()  # type: ignore[index]
+                        if has_qvals
+                        else [-1.0] * (j - i)
                     )
+                    if is_const_strand:
+                        s_const = strand_codes_or_str
+                        fh.writelines(
+                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                            f"\t{s_const}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv)}\n"
+                            for ix, st, en, val, sd, h, pv, qv in zip(
+                                idx_l, st_l, en_l, val_l, sd_l, h_l, pv_l, qv_l
+                            )
+                        )
+                    else:
+                        str_l = _strand_slice(i, j)
+                        fh.writelines(
+                            f"{chrom}\tgenetrack\t.\t{st}\t{en}\t{_format_score(val)}"
+                            f"\t{s}\t.\t{_format_gff_attrs(sd, h, ix, pv, qv)}\n"
+                            for ix, st, en, val, s, sd, h, pv, qv in zip(
+                                idx_l, st_l, en_l, val_l, str_l, sd_l, h_l, pv_l, qv_l
+                            )
+                        )
         elif fmt == "txt":
             for i in range(0, n, step):
                 j = min(n, i + step)
@@ -2769,32 +2896,73 @@ class PeakStreamWriter:
                     )
         elif fmt == "narrowpeak":
             base_idx = self.total_written + 1
+            has_stats = neg_log10_pvalues is not None or neg_log10_qvalues is not None
             for i in range(0, n, step):
                 j = min(n, i + step)
                 idx_l = indices[i:j].tolist()
                 st_l = starts[i:j].tolist()
                 en_l = ends[i:j].tolist()
                 val_l = values[i:j].tolist()
-                if is_const_strand:
-                    s_const = strand_codes_or_str
-                    fh.writelines(
-                        f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
-                        f"{min(1000, max(0, int(round(val))))}\t{s_const}\t"
-                        f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
-                        for pnum, (ix, st, en, val) in enumerate(
-                            zip(idx_l, st_l, en_l, val_l), start=base_idx + i
+                if not has_stats:
+                    if is_const_strand:
+                        s_const = strand_codes_or_str
+                        fh.writelines(
+                            f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                            f"{min(1000, max(0, int(round(val))))}\t{s_const}\t"
+                            f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
+                            for pnum, (ix, st, en, val) in enumerate(
+                                zip(idx_l, st_l, en_l, val_l), start=base_idx + i
+                            )
                         )
-                    )
+                    else:
+                        str_l = _strand_slice(i, j)
+                        fh.writelines(
+                            f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                            f"{min(1000, max(0, int(round(val))))}\t{s}\t"
+                            f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
+                            for pnum, (ix, st, en, val, s) in enumerate(
+                                zip(idx_l, st_l, en_l, val_l, str_l), start=base_idx + i
+                            )
+                        )
                 else:
-                    str_l = _strand_slice(i, j)
-                    fh.writelines(
-                        f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
-                        f"{min(1000, max(0, int(round(val))))}\t{s}\t"
-                        f"{val:.6g}\t-1\t-1\t{max(0, (ix - 1) - max(0, st - 1))}\n"
-                        for pnum, (ix, st, en, val, s) in enumerate(
-                            zip(idx_l, st_l, en_l, val_l, str_l), start=base_idx + i
-                        )
+                    pv_l = (
+                        neg_log10_pvalues[i:j].tolist()
+                        if neg_log10_pvalues is not None
+                        else [-1.0] * (j - i)
                     )
+                    qv_l = (
+                        neg_log10_qvalues[i:j].tolist()
+                        if neg_log10_qvalues is not None
+                        else [-1.0] * (j - i)
+                    )
+                    if is_const_strand:
+                        s_const = strand_codes_or_str
+                        fh.writelines(
+                            f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                            f"{min(1000, max(0, int(round(val))))}\t{s_const}\t"
+                            f"{val:.6g}\t"
+                            f"{f'{pv:.4f}' if pv >= 0.0 else '-1'}\t"
+                            f"{f'{qv:.4f}' if qv >= 0.0 else '-1'}\t"
+                            f"{max(0, (ix - 1) - max(0, st - 1))}\n"
+                            for pnum, (ix, st, en, val, pv, qv) in enumerate(
+                                zip(idx_l, st_l, en_l, val_l, pv_l, qv_l),
+                                start=base_idx + i,
+                            )
+                        )
+                    else:
+                        str_l = _strand_slice(i, j)
+                        fh.writelines(
+                            f"{chrom}\t{max(0, st - 1)}\t{en}\tpeak_{pnum}\t"
+                            f"{min(1000, max(0, int(round(val))))}\t{s}\t"
+                            f"{val:.6g}\t"
+                            f"{f'{pv:.4f}' if pv >= 0.0 else '-1'}\t"
+                            f"{f'{qv:.4f}' if qv >= 0.0 else '-1'}\t"
+                            f"{max(0, (ix - 1) - max(0, st - 1))}\n"
+                            for pnum, (ix, st, en, val, s, pv, qv) in enumerate(
+                                zip(idx_l, st_l, en_l, val_l, str_l, pv_l, qv_l),
+                                start=base_idx + i,
+                            )
+                        )
 
         self.total_written += n
         return n
@@ -2846,6 +3014,11 @@ def read_replicate_peaks(
                 val = float(parts[5]) if parts[5] != "." else 0.0
                 strand = parts[6].strip() or "."
                 attrs = _parse_gff_attrs(parts[8])
+                parsed_idx = (
+                    _parse_int_or_none(attrs["index"]) if "index" in attrs else None
+                )
+                if parsed_idx is not None:
+                    mid = parsed_idx
                 dist = 0
                 if "cw_distance" in attrs:
                     try:
@@ -2867,7 +3040,7 @@ def read_replicate_peaks(
                 end1 = _parse_int_or_none(parts[2])
                 if start0 is None or end1 is None:
                     continue
-                mid = (start0 + 1 + end1) // 2
+                mid = (start0 + 1) if end1 <= start0 else (start0 + 1 + end1) // 2
                 val = float(parts[4]) if parts[4] != "." else 0.0
                 strand = parts[5].strip() if len(parts) >= 6 else "."
                 peaks.append(

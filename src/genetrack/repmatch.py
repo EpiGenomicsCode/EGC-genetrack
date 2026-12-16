@@ -50,6 +50,7 @@ __all__ = [
 
 _VALID_METHODS = {"closest", "largest"}
 _VALID_FORMATS = {"gff", "gff3", "txt"}
+_VALID_NORMALIZATIONS = {"legacy", "deseq", "shared"}
 _PEAK_EXTENSIONS = (".gff", ".gff3", ".txt", ".bed")
 _EXCLUDED_FILENAMES = {
     "key.txt",
@@ -59,6 +60,7 @@ _EXCLUDED_FILENAMES = {
 }
 _EXCLUDED_PREFIXES = ("summary.", "histogram.", "combined.")
 _CW_DISTANCE_RE = re.compile(r"(?:^|;)\s*cw_distance\s*=\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
+_INDEX_ATTR_RE = re.compile(r"(?:^|;)\s*index\s*=\s*([-+]?\d+)(?:\s*(?:;|$))", re.IGNORECASE)
 _NATURAL_CHUNK_RE = re.compile(r"(\d+)")
 _STRAND_ENCODE: dict[str, int] = {".": 0, "+": 1, "-": 2}
 _STRAND_DECODE: tuple[str, str, str] = (".", "+", "-")
@@ -169,6 +171,16 @@ def _parse_cw_distance(attr_field: str) -> int:
     return _parse_int_tolerant(match.group(1))
 
 
+def _parse_index_attr(attr_field: str) -> int | None:
+    """Extract integer summit ``index`` from GFF attributes, returning None if absent."""
+    if "index" not in attr_field.lower():
+        return None
+    match = _INDEX_ATTR_RE.search(attr_field)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
 def parse_replicate_file(path: str | Path, replicate_id: int) -> list[ReplicatePeak]:
     """Parse a replicate peak file into a list of ``ReplicatePeak`` objects.
 
@@ -213,7 +225,8 @@ def parse_replicate_file(path: str | Path, replicate_id: int) -> list[ReplicateP
                     continue
                 strand_tok = cols[6].strip()
                 strand = strand_tok if strand_tok in {"+", "-", "."} else "."
-                midpoint = (start + end) // 2
+                idx_val = _parse_index_attr(cols[8])
+                midpoint = idx_val if idx_val is not None else (start + end) // 2
                 distance = _parse_cw_distance(cols[8])
                 peaks.append(
                     ReplicatePeak(
@@ -356,7 +369,7 @@ class _ReplicatePartitionStore:
 
     def find_best(self, lo: int, hi: int, ref_mid: int, method: str) -> int | None:
         n = len(self.peaks)
-        if n == 0:
+        if n == 0 or lo > hi:
             return None
         idx = self.find_next(bisect_left(self.mids, lo))
         best_idx: int | None = None
@@ -397,6 +410,598 @@ def _distance_schedule(distance: int, distance_step: int) -> list[int]:
     return steps
 
 
+def _span_window(min_mid: int, max_mid: int, d: int, max_span: int | None) -> tuple[int, int]:
+    lo = min_mid - d
+    hi = max_mid + d
+    if max_span is not None:
+        lo_span = max_mid - max_span
+        if lo_span > lo:
+            lo = lo_span
+        hi_span = min_mid + max_span
+        if hi_span < hi:
+            hi = hi_span
+    return lo, hi
+
+
+def _deseq_primary_from_matrix(
+    complete_mat: NDArray[np.float64],
+    rep_ids: list[int],
+) -> tuple[dict[int, float], float, NDArray[np.float64]]:
+    """Compute DESeq2 median-of-ratios size factors from complete positive (N, R) matrix."""
+    log_mat = np.log(complete_mat)
+    geo_means = np.exp(np.mean(log_mat, axis=1))
+    ratios = complete_mat / geo_means[:, None]
+    raw_s = np.median(ratios, axis=0)
+    s_med = float(np.median(raw_s))
+    centered_s = raw_s / s_med
+    scales = (1.0 / centered_s).astype(np.float64, copy=False)
+    global_median = float(np.median(geo_means))
+    rep_meds_arr = np.median(complete_mat, axis=0)
+    replicate_medians = {r_id: float(rep_meds_arr[ri]) for ri, r_id in enumerate(rep_ids)}
+    return replicate_medians, global_median, scales
+
+
+def _deseq_pairwise_from_edges(
+    num_reps: int,
+    pair_weights: Mapping[tuple[int, int], int],
+    pair_deltas: Mapping[tuple[int, int], float],
+) -> NDArray[np.float64] | None:
+    """Solve weighted pairwise log-ratio Laplacian L x = b with sum(x) = 0."""
+    if num_reps < 2 or not pair_weights:
+        return None
+
+    # Verify pairwise overlap graph is connected across all R replicates.
+    adj: list[list[int]] = [[] for _ in range(num_reps)]
+    for a, b_idx in pair_weights:
+        adj[a].append(b_idx)
+        adj[b_idx].append(a)
+    visited = [False] * num_reps
+    stack = [0]
+    visited[0] = True
+    seen = 1
+    while stack:
+        u = stack.pop()
+        for v in adj[u]:
+            if not visited[v]:
+                visited[v] = True
+                seen += 1
+                stack.append(v)
+    if seen != num_reps:
+        return None
+
+    L = np.zeros((num_reps, num_reps), dtype=np.float64)
+    b = np.zeros(num_reps, dtype=np.float64)
+    for (a, b_idx), w in pair_weights.items():
+        wf = float(w)
+        delta = pair_deltas[(a, b_idx)]
+        L[a, a] += wf
+        L[b_idx, b_idx] += wf
+        L[a, b_idx] -= wf
+        L[b_idx, a] -= wf
+        b[a] += wf * delta
+        b[b_idx] -= wf * delta
+
+    A = np.vstack([L, np.ones((1, num_reps), dtype=np.float64)])
+    rhs = np.concatenate([b, np.zeros(1, dtype=np.float64)])
+    x, _, _, _ = np.linalg.lstsq(A, rhs, rcond=None)
+    raw_s = np.exp(x)
+    s_med = float(np.median(raw_s))
+    if s_med <= 0.0 or not math.isfinite(s_med):
+        return None
+    centered_s = raw_s / s_med
+    scales = (1.0 / centered_s).astype(np.float64, copy=False)
+    if not np.all(np.isfinite(scales)):
+        return None
+    return scales
+
+
+def _compute_pairwise_edges_from_groups(
+    groups: Sequence[MatchedGroup],
+    rep_ids: list[int],
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], float]]:
+    num_reps = len(rep_ids)
+    rep_pos = {r_id: ri for ri, r_id in enumerate(rep_ids)}
+    pair_lists: dict[tuple[int, int], list[float]] = defaultdict(list)
+
+    for group in groups:
+        present: list[tuple[int, float]] = []
+        for r_id, pk in group.peaks.items():
+            if pk.value > 0.0:
+                pos = rep_pos.get(r_id)
+                if pos is not None:
+                    present.append((pos, float(pk.value)))
+        if len(present) < 2:
+            continue
+        present.sort(key=lambda item: item[0])
+        m = len(present)
+        for i in range(m):
+            a, va = present[i]
+            log_va = math.log(va)
+            for j in range(i + 1, m):
+                b_idx, vb = present[j]
+                pair_lists[(a, b_idx)].append(log_va - math.log(vb))
+
+    pair_weights: dict[tuple[int, int], int] = {}
+    pair_deltas: dict[tuple[int, int], float] = {}
+    for pair_key, vals in pair_lists.items():
+        if vals:
+            pair_weights[pair_key] = len(vals)
+            pair_deltas[pair_key] = float(np.median(np.asarray(vals, dtype=np.float64)))
+    return pair_weights, pair_deltas
+
+
+def _match_partitions_standard(
+    partitions: Mapping[tuple[str, str], Mapping[int, list[ReplicatePeak]]],
+    *,
+    steps: Sequence[int],
+    num_required: int,
+    method: str,
+    order_independent: bool,
+    max_span: int | None,
+    collect_orphans: bool = True,
+) -> tuple[list[MatchedGroup], list[ReplicatePeak]]:
+    all_groups: list[MatchedGroup] = []
+    all_orphans: list[ReplicatePeak] = []
+
+    sorted_part_keys = sorted(
+        partitions.keys(),
+        key=lambda k: (_natural_chrom_key(k[0]), _strand_sort_key(k[1])),
+    )
+
+    for part_key in sorted_part_keys:
+        chrom = part_key[0]
+        rep_peak_map = partitions[part_key]
+        part_rep_ids = sorted(rep_peak_map.keys())
+        stores: dict[int, _ReplicatePartitionStore] = {
+            r: _ReplicatePartitionStore(list(rep_peak_map[r])) for r in part_rep_ids
+        }
+        part_groups: list[MatchedGroup] = []
+
+        if len(part_rep_ids) >= num_required:
+            for d in steps:
+                # 1. Enlarge existing groups on this partition across missing replicates.
+                if order_independent:
+                    for group in part_groups:
+                        missing = [r for r in part_rep_ids if r not in group.peaks]
+                        if not missing:
+                            continue
+                        mids_vals = [p.midpoint for p in group.peaks.values()]
+                        min_mid = min(mids_vals)
+                        max_mid = max(mids_vals)
+                        while missing:
+                            ref_mid = _median_int(mids_vals)
+                            lo, hi = _span_window(min_mid, max_mid, d, max_span)
+                            best_r: int | None = None
+                            best_idx: int | None = None
+                            best_key: tuple[float, float, int, int, int] | None = None
+                            for r in missing:
+                                cand_idx = stores[r].find_best(lo, hi, ref_mid, method)
+                                if cand_idx is None:
+                                    continue
+                                pk = stores[r].peaks[cand_idx]
+                                dist = float(abs(pk.midpoint - ref_mid))
+                                if method == "closest":
+                                    key = (dist, -pk.value, pk.midpoint, pk.distance, r)
+                                else:
+                                    key = (-pk.value, dist, pk.midpoint, pk.distance, r)
+                                if best_key is None or key < best_key:
+                                    best_key = key
+                                    best_r = r
+                                    best_idx = cand_idx
+                            if best_r is None or best_idx is None:
+                                break
+                            pk = stores[best_r].peaks[best_idx]
+                            group.peaks[best_r] = pk
+                            stores[best_r].consume(best_idx)
+                            mids_vals.append(pk.midpoint)
+                            if pk.midpoint < min_mid:
+                                min_mid = pk.midpoint
+                            if pk.midpoint > max_mid:
+                                max_mid = pk.midpoint
+                            missing.remove(best_r)
+                else:
+                    for group in part_groups:
+                        missing = [r for r in part_rep_ids if r not in group.peaks]
+                        while missing:
+                            added_any = False
+                            still_missing: list[int] = []
+                            mids_vals = [p.midpoint for p in group.peaks.values()]
+                            min_mid = min(mids_vals)
+                            max_mid = max(mids_vals)
+                            for r in missing:
+                                ref_mid = group.midpoint
+                                lo, hi = _span_window(min_mid, max_mid, d, max_span)
+                                best_idx = stores[r].find_best(lo, hi, ref_mid, method)
+                                if best_idx is not None:
+                                    pk = stores[r].peaks[best_idx]
+                                    group.peaks[r] = pk
+                                    stores[r].consume(best_idx)
+                                    if pk.midpoint < min_mid:
+                                        min_mid = pk.midpoint
+                                    if pk.midpoint > max_mid:
+                                        max_mid = pk.midpoint
+                                    added_any = True
+                                else:
+                                    still_missing.append(r)
+                            if not added_any:
+                                break
+                            missing = still_missing
+
+                # 2. Seed new groups.
+                if order_independent:
+                    pooled: list[tuple[float, int, int, int, int]] = []
+                    for r in part_rep_ids:
+                        st = stores[r]
+                        for idx in st.alive_indices():
+                            pk = st.peaks[idx]
+                            pooled.append((-pk.value, pk.midpoint, pk.distance, r, idx))
+                    pooled.sort()
+
+                    for _, _, _, seed_rep, seed_idx in pooled:
+                        seed_store = stores[seed_rep]
+                        if not seed_store.alive[seed_idx]:
+                            continue
+                        seed_peak = seed_store.peaks[seed_idx]
+                        chosen: dict[int, tuple[int, ReplicatePeak]] = {
+                            seed_rep: (seed_idx, seed_peak)
+                        }
+                        chosen_mids = [seed_peak.midpoint]
+                        min_mid = seed_peak.midpoint
+                        max_mid = seed_peak.midpoint
+                        remaining = [r for r in part_rep_ids if r != seed_rep]
+
+                        while remaining:
+                            ref_mid = _median_int(chosen_mids)
+                            lo, hi = _span_window(min_mid, max_mid, d, max_span)
+                            best_r = None
+                            best_idx = None
+                            best_key = None
+                            for other_rep in remaining:
+                                cand_idx = stores[other_rep].find_best(lo, hi, ref_mid, method)
+                                if cand_idx is None:
+                                    continue
+                                pk = stores[other_rep].peaks[cand_idx]
+                                dist = float(abs(pk.midpoint - ref_mid))
+                                if method == "closest":
+                                    key = (dist, -pk.value, pk.midpoint, pk.distance, other_rep)
+                                else:
+                                    key = (-pk.value, dist, pk.midpoint, pk.distance, other_rep)
+                                if best_key is None or key < best_key:
+                                    best_key = key
+                                    best_r = other_rep
+                                    best_idx = cand_idx
+                            if best_r is None or best_idx is None:
+                                break
+                            pk = stores[best_r].peaks[best_idx]
+                            chosen[best_r] = (best_idx, pk)
+                            chosen_mids.append(pk.midpoint)
+                            if pk.midpoint < min_mid:
+                                min_mid = pk.midpoint
+                            if pk.midpoint > max_mid:
+                                max_mid = pk.midpoint
+                            remaining.remove(best_r)
+
+                        if len(chosen) >= num_required:
+                            for r, (idx, _) in chosen.items():
+                                stores[r].consume(idx)
+                            part_groups.append(
+                                MatchedGroup(
+                                    chrom=chrom,
+                                    peaks={r: pk for r, (_, pk) in chosen.items()},
+                                )
+                            )
+                else:
+                    n_part_reps = len(part_rep_ids)
+                    for main_pos, main_rep in enumerate(part_rep_ids):
+                        if n_part_reps - main_pos < num_required:
+                            break
+                        main_store = stores[main_rep]
+                        alive_idxs = main_store.alive_indices()
+                        if not alive_idxs:
+                            continue
+                        alive_idxs.sort(
+                            key=lambda i: (
+                                -main_store.peaks[i].value,
+                                main_store.peaks[i].midpoint,
+                                i,
+                            )
+                        )
+                        other_reps_template = part_rep_ids[main_pos + 1 :]
+
+                        for seed_idx in alive_idxs:
+                            if not main_store.alive[seed_idx]:
+                                continue
+                            seed_peak = main_store.peaks[seed_idx]
+                            chosen = {main_rep: (seed_idx, seed_peak)}
+                            min_mid = seed_peak.midpoint
+                            max_mid = seed_peak.midpoint
+                            remaining = list(other_reps_template)
+
+                            while remaining:
+                                added_any = False
+                                next_remaining: list[int] = []
+                                for other_rep in remaining:
+                                    ref_mid = _median_int(
+                                        [pk.midpoint for _, pk in chosen.values()]
+                                    )
+                                    lo, hi = _span_window(min_mid, max_mid, d, max_span)
+                                    best_idx = stores[other_rep].find_best(lo, hi, ref_mid, method)
+                                    if best_idx is not None:
+                                        pk = stores[other_rep].peaks[best_idx]
+                                        chosen[other_rep] = (best_idx, pk)
+                                        if pk.midpoint < min_mid:
+                                            min_mid = pk.midpoint
+                                        if pk.midpoint > max_mid:
+                                            max_mid = pk.midpoint
+                                        added_any = True
+                                    else:
+                                        next_remaining.append(other_rep)
+                                if not added_any:
+                                    break
+                                remaining = next_remaining
+
+                            if len(chosen) >= num_required:
+                                for r, (idx, _) in chosen.items():
+                                    stores[r].consume(idx)
+                                part_groups.append(
+                                    MatchedGroup(
+                                        chrom=chrom,
+                                        peaks={r: pk for r, (_, pk) in chosen.items()},
+                                    )
+                                )
+
+        all_groups.extend(part_groups)
+        if collect_orphans:
+            for r in part_rep_ids:
+                store = stores[r]
+                for idx in store.alive_indices():
+                    all_orphans.append(store.peaks[idx])
+
+    return all_groups, all_orphans
+
+
+def _match_replicates_core(
+    replicates: Mapping[int, Sequence[ReplicatePeak]],
+    *,
+    method: str = "closest",
+    distance: int = 50,
+    distance_step: int = 0,
+    num_required: int = 2,
+    low_limit: int = -1000,
+    up_limit: int = 1000,
+    strand_aware: bool = False,
+    replicate_files: Mapping[int, str] | None = None,
+    normalization: str = "legacy",
+    order_independent: bool = False,
+    max_span: int | None = None,
+    missing_as_zero: bool = False,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
+) -> tuple[RepMatchResult, dict[int, float]]:
+    if method not in _VALID_METHODS:
+        raise ValueError(f"Unsupported method {method!r}; expected one of {sorted(_VALID_METHODS)}")
+    if normalization not in _VALID_NORMALIZATIONS:
+        raise ValueError(
+            f"Unsupported normalization {normalization!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
+        )
+    if distance < 0:
+        raise ValueError(f"distance must be >= 0, got {distance}")
+    if distance_step < 0:
+        raise ValueError(f"distance_step must be >= 0, got {distance_step}")
+    if num_required < 2:
+        raise ValueError(f"num_required must be >= 2, got {num_required}")
+    if low_limit > up_limit:
+        raise ValueError(f"low_limit ({low_limit}) must be <= up_limit ({up_limit})")
+    if max_span is not None and max_span < 0:
+        raise ValueError(f"max_span must be >= 0 or None, got {max_span}")
+    if fdr_shift_bp < 0:
+        raise ValueError(f"fdr_shift_bp must be >= 0, got {fdr_shift_bp}")
+
+    rep_ids = sorted(replicates.keys())
+    num_reps = len(rep_ids)
+    rep_file_map: dict[int, str] = (
+        {r: str(replicate_files[r]) for r in rep_ids if r in replicate_files}
+        if replicate_files is not None
+        else {r: f"replicate_{r}" for r in rep_ids}
+    )
+    for r in rep_ids:
+        rep_file_map.setdefault(r, f"replicate_{r}")
+
+    # Partition peaks strictly by (chrom, strand) or (chrom,) so chromosomes
+    # (and optionally strands) can never cross-contaminate.
+    partitions: dict[tuple[str, str], dict[int, list[ReplicatePeak]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for rep_id in rep_ids:
+        for peak in replicates[rep_id]:
+            if peak.distance < low_limit or peak.distance > up_limit:
+                continue
+            part_key = (peak.chrom, peak.strand if strand_aware else ".")
+            partitions[part_key][rep_id].append(peak)
+
+    steps = _distance_schedule(distance, distance_step)
+    all_groups, all_orphans = _match_partitions_standard(
+        partitions,
+        steps=steps,
+        num_required=num_required,
+        method=method,
+        order_independent=order_independent,
+        max_span=max_span,
+        collect_orphans=True,
+    )
+
+    # Sort groups and orphans deterministically in natural chromosome order.
+    all_groups.sort(
+        key=lambda g: (
+            _natural_chrom_key(g.chrom),
+            g.midpoint,
+            -g.num_replicates,
+            -g.value_sum,
+        )
+    )
+    all_orphans.sort(
+        key=lambda p: (
+            _natural_chrom_key(p.chrom),
+            p.midpoint,
+            p.replicate_id,
+            -p.value,
+        )
+    )
+
+    # Compute legacy per-replicate matched counts and medians.
+    rep_matched_values: dict[int, list[float]] = {r: [] for r in rep_ids}
+    for group in all_groups:
+        for r, pk in group.peaks.items():
+            rep_matched_values.setdefault(r, []).append(pk.value)
+
+    matched_counts = [len(rep_matched_values.get(r, [])) for r in rep_ids]
+    legacy_rep_medians: dict[int, float] = {
+        r: _median_float(rep_matched_values.get(r, [])) for r in rep_ids
+    }
+    legacy_pos_medians = [m for m in legacy_rep_medians.values() if m > 0.0]
+    legacy_global_median = _median_float(legacy_pos_medians)
+
+    replicate_medians: dict[int, float] = legacy_rep_medians
+    global_median: float = legacy_global_median
+    scales_arr: NDArray[np.float64] | None = None
+
+    if normalization == "legacy" or num_reps == 0 or not all_groups:
+        scales_arr = _compute_compact_scales(
+            rep_ids,
+            legacy_rep_medians,
+            matched_counts,
+            legacy_global_median,
+            len(all_groups),
+        )
+    else:
+        complete_rows: list[list[float]] = []
+        for group in all_groups:
+            if len(group.peaks) == num_reps:
+                row_vals = [float(group.peaks[r].value) for r in rep_ids]
+                if all(v > 0.0 for v in row_vals):
+                    complete_rows.append(row_vals)
+
+        n_complete = len(complete_rows)
+        if normalization == "deseq":
+            if n_complete >= 20 or (n_complete > 0 and num_reps == 2):
+                complete_mat = np.asarray(complete_rows, dtype=np.float64)
+                replicate_medians, global_median, scales_arr = _deseq_primary_from_matrix(
+                    complete_mat, rep_ids
+                )
+            elif num_reps >= 3:
+                pair_weights, pair_deltas = _compute_pairwise_edges_from_groups(all_groups, rep_ids)
+                scales_arr = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
+        elif normalization == "shared":
+            if n_complete > 0:
+                complete_mat = np.asarray(complete_rows, dtype=np.float64)
+                rep_meds_arr = np.median(complete_mat, axis=0)
+                replicate_medians = {
+                    r_id: float(rep_meds_arr[ri]) for ri, r_id in enumerate(rep_ids)
+                }
+                pos_meds = [m for m in replicate_medians.values() if m > 0.0]
+                global_median = _median_float(pos_meds)
+                scales_arr = _compute_compact_scales(
+                    rep_ids,
+                    replicate_medians,
+                    matched_counts,
+                    global_median,
+                    len(all_groups),
+                )
+            else:
+                pair_weights, pair_deltas = _compute_pairwise_edges_from_groups(all_groups, rep_ids)
+                scales_arr = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
+
+        if scales_arr is None:
+            replicate_medians = legacy_rep_medians
+            global_median = legacy_global_median
+            scales_arr = _compute_compact_scales(
+                rep_ids,
+                legacy_rep_medians,
+                matched_counts,
+                legacy_global_median,
+                len(all_groups),
+            )
+
+    scale_map: dict[int, float] = {
+        r_id: float(scales_arr[ri]) for ri, r_id in enumerate(rep_ids)
+    }
+
+    for group in all_groups:
+        norm_map: dict[int, float] = {}
+        for r in rep_ids:
+            pk = group.peaks.get(r)
+            if pk is not None:
+                sc = scale_map[r]
+                norm_map[r] = 0.0 if sc == 0.0 else float(pk.value * sc)
+            elif missing_as_zero:
+                norm_map[r] = 0.0
+        group.normalized_values = norm_map
+
+    global_median_distance = _median_float([float(g.peakpeak_distance) for g in all_groups])
+
+    # Optional shifted-coordinate null matching pass for empirical spatial FDR.
+    null_shifted_groups: int | None = None
+    empirical_fdr: float | None = None
+    if estimate_fdr:
+        shifted_partitions: dict[tuple[str, str], dict[int, list[ReplicatePeak]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        rep_shift = {r_id: ri * fdr_shift_bp for ri, r_id in enumerate(rep_ids)}
+        for part_key, rep_peak_map in partitions.items():
+            for rep_id, pk_list in rep_peak_map.items():
+                shift = rep_shift[rep_id]
+                if shift == 0:
+                    shifted_partitions[part_key][rep_id] = pk_list
+                else:
+                    shifted_partitions[part_key][rep_id] = [
+                        ReplicatePeak(
+                            chrom=p.chrom,
+                            midpoint=p.midpoint + shift,
+                            value=p.value,
+                            distance=p.distance,
+                            replicate_id=p.replicate_id,
+                            strand=p.strand,
+                        )
+                        for p in pk_list
+                    ]
+        null_groups, _ = _match_partitions_standard(
+            shifted_partitions,
+            steps=steps,
+            num_required=num_required,
+            method=method,
+            order_independent=order_independent,
+            max_span=max_span,
+            collect_orphans=False,
+        )
+        null_shifted_groups = len(null_groups)
+        total_groups = len(all_groups)
+        empirical_fdr = (
+            0.0 if total_groups == 0 else min(1.0, null_shifted_groups / max(1, total_groups))
+        )
+
+    # Replicate count histogram: 1 = orphans, 2..R = matched groups of size k.
+    max_rep_bin = max(len(rep_ids), max((g.num_replicates for g in all_groups), default=1))
+    replicate_count_hist: dict[int, int] = {k: 0 for k in range(1, max(2, max_rep_bin + 1))}
+    replicate_count_hist[1] = len(all_orphans)
+    for group in all_groups:
+        k = group.num_replicates
+        replicate_count_hist[k] = replicate_count_hist.get(k, 0) + 1
+
+    result = RepMatchResult(
+        method=method,
+        groups=all_groups,
+        orphans=all_orphans,
+        replicate_medians=replicate_medians,
+        replicate_files=rep_file_map,
+        global_median=global_median,
+        global_median_distance=global_median_distance,
+        replicate_count_hist=replicate_count_hist,
+        empirical_fdr=empirical_fdr,
+        null_shifted_groups=null_shifted_groups,
+    )
+    return result, scale_map
+
+
 def match_replicates(
     replicates: Mapping[int, Sequence[ReplicatePeak]],
     *,
@@ -408,6 +1013,12 @@ def match_replicates(
     up_limit: int = 1000,
     strand_aware: bool = False,
     replicate_files: Mapping[int, str] | None = None,
+    normalization: str = "legacy",
+    order_independent: bool = False,
+    max_span: int | None = None,
+    missing_as_zero: bool = False,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
 ) -> RepMatchResult:
     """Match peaks across 2 or more replicates and normalize matched values.
 
@@ -432,230 +1043,46 @@ def match_replicates(
         ``chrom`` only.
     replicate_files:
         Optional mapping of ``replicate_id -> filename`` stored in the result.
+    normalization:
+        Normalization mode: ``"legacy"`` (per-replicate matched median ratio),
+        ``"deseq"`` (DESeq2 median-of-ratios size factors with pairwise log-ratio
+        fallback), or ``"shared"`` (complete R-way shared-site medians with
+        pairwise fallback).
+    order_independent:
+        If ``True``, seed groups in global descending value order across all
+        replicates and recruit partners symmetrically so input replicate order
+        does not bias matching.
+    max_span:
+        Optional maximum allowed total midpoint span ``max_mid - min_mid`` (bp)
+        for any matched group, preventing single-linkage chaining.
+    missing_as_zero:
+        If ``True``, compute each group's ``normalized_value`` median over all
+        ``R`` replicates, treating absent replicates as ``0.0``.
+    estimate_fdr:
+        If ``True``, run a shifted-coordinate null matching pass to estimate
+        empirical spatial FDR.
+    fdr_shift_bp:
+        Coordinate shift increment (bp) per replicate for the null FDR pass
+        (replicate ``r`` shifted by ``+(r - 1) * fdr_shift_bp``).
     """
-    if method not in _VALID_METHODS:
-        raise ValueError(f"Unsupported method {method!r}; expected one of {sorted(_VALID_METHODS)}")
-    if distance < 0:
-        raise ValueError(f"distance must be >= 0, got {distance}")
-    if distance_step < 0:
-        raise ValueError(f"distance_step must be >= 0, got {distance_step}")
-    if num_required < 2:
-        raise ValueError(f"num_required must be >= 2, got {num_required}")
-    if low_limit > up_limit:
-        raise ValueError(f"low_limit ({low_limit}) must be <= up_limit ({up_limit})")
-
-    rep_ids = sorted(replicates.keys())
-    rep_file_map: dict[int, str] = (
-        {r: str(replicate_files[r]) for r in rep_ids if r in replicate_files}
-        if replicate_files is not None
-        else {r: f"replicate_{r}" for r in rep_ids}
-    )
-    for r in rep_ids:
-        rep_file_map.setdefault(r, f"replicate_{r}")
-
-    # Partition peaks strictly by (chrom, strand) or (chrom,) so chromosomes
-    # (and optionally strands) can never cross-contaminate.
-    partitions: dict[tuple[str, str], dict[int, list[ReplicatePeak]]] = defaultdict(
-        lambda: defaultdict(list)
-    )
-    for rep_id in rep_ids:
-        for peak in replicates[rep_id]:
-            if peak.distance < low_limit or peak.distance > up_limit:
-                continue
-            part_key = (peak.chrom, peak.strand if strand_aware else ".")
-            partitions[part_key][rep_id].append(peak)
-
-    steps = _distance_schedule(distance, distance_step)
-    all_groups: list[MatchedGroup] = []
-    all_orphans: list[ReplicatePeak] = []
-
-    sorted_part_keys = sorted(
-        partitions.keys(),
-        key=lambda k: (_natural_chrom_key(k[0]), _strand_sort_key(k[1])),
-    )
-
-    for part_key in sorted_part_keys:
-        chrom = part_key[0]
-        rep_peak_map = partitions[part_key]
-        part_rep_ids = sorted(rep_peak_map.keys())
-        stores: dict[int, _ReplicatePartitionStore] = {
-            r: _ReplicatePartitionStore(rep_peak_map[r]) for r in part_rep_ids
-        }
-        part_groups: list[MatchedGroup] = []
-
-        if len(part_rep_ids) >= num_required:
-            for d in steps:
-                # 1. Enlarge existing groups on this partition across missing replicates.
-                for group in part_groups:
-                    missing = [r for r in part_rep_ids if r not in group.peaks]
-                    while missing:
-                        added_any = False
-                        still_missing: list[int] = []
-                        mids_vals = [p.midpoint for p in group.peaks.values()]
-                        min_mid = min(mids_vals)
-                        max_mid = max(mids_vals)
-                        for r in missing:
-                            ref_mid = group.midpoint
-                            best_idx = stores[r].find_best(min_mid - d, max_mid + d, ref_mid, method)
-                            if best_idx is not None:
-                                pk = stores[r].peaks[best_idx]
-                                group.peaks[r] = pk
-                                stores[r].consume(best_idx)
-                                if pk.midpoint < min_mid:
-                                    min_mid = pk.midpoint
-                                if pk.midpoint > max_mid:
-                                    max_mid = pk.midpoint
-                                added_any = True
-                            else:
-                                still_missing.append(r)
-                        if not added_any:
-                            break
-                        missing = still_missing
-
-                # 2. Seed new groups from each main replicate in sorted rep_id order.
-                n_part_reps = len(part_rep_ids)
-                for main_pos, main_rep in enumerate(part_rep_ids):
-                    if n_part_reps - main_pos < num_required:
-                        break
-                    main_store = stores[main_rep]
-                    alive_idxs = main_store.alive_indices()
-                    if not alive_idxs:
-                        continue
-                    alive_idxs.sort(
-                        key=lambda i: (
-                            -main_store.peaks[i].value,
-                            main_store.peaks[i].midpoint,
-                            i,
-                        )
-                    )
-                    other_reps_template = part_rep_ids[main_pos + 1 :]
-
-                    for seed_idx in alive_idxs:
-                        if not main_store.alive[seed_idx]:
-                            continue
-                        seed_peak = main_store.peaks[seed_idx]
-                        chosen: dict[int, tuple[int, ReplicatePeak]] = {
-                            main_rep: (seed_idx, seed_peak)
-                        }
-                        min_mid = seed_peak.midpoint
-                        max_mid = seed_peak.midpoint
-                        remaining = list(other_reps_template)
-
-                        while remaining:
-                            added_any = False
-                            next_remaining: list[int] = []
-                            for other_rep in remaining:
-                                ref_mid = _median_int(
-                                    [pk.midpoint for _, pk in chosen.values()]
-                                )
-                                best_idx = stores[other_rep].find_best(
-                                    min_mid - d, max_mid + d, ref_mid, method
-                                )
-                                if best_idx is not None:
-                                    pk = stores[other_rep].peaks[best_idx]
-                                    chosen[other_rep] = (best_idx, pk)
-                                    if pk.midpoint < min_mid:
-                                        min_mid = pk.midpoint
-                                    if pk.midpoint > max_mid:
-                                        max_mid = pk.midpoint
-                                    added_any = True
-                                else:
-                                    next_remaining.append(other_rep)
-                            if not added_any:
-                                break
-                            remaining = next_remaining
-
-                        if len(chosen) >= num_required:
-                            for r, (idx, _) in chosen.items():
-                                stores[r].consume(idx)
-                            part_groups.append(
-                                MatchedGroup(
-                                    chrom=chrom,
-                                    peaks={r: pk for r, (_, pk) in chosen.items()},
-                                )
-                            )
-
-        all_groups.extend(part_groups)
-        for r in part_rep_ids:
-            store = stores[r]
-            for idx in store.alive_indices():
-                all_orphans.append(store.peaks[idx])
-
-    # Sort groups and orphans deterministically in natural chromosome order.
-    all_groups.sort(
-        key=lambda g: (
-            _natural_chrom_key(g.chrom),
-            g.midpoint,
-            -g.num_replicates,
-            -g.value_sum,
-        )
-    )
-    all_orphans.sort(
-        key=lambda p: (
-            _natural_chrom_key(p.chrom),
-            p.midpoint,
-            p.replicate_id,
-            -p.value,
-        )
-    )
-
-    # Compute per-replicate medians over matched peaks and median-ratio normalization.
-    rep_matched_values: dict[int, list[float]] = {r: [] for r in rep_ids}
-    for group in all_groups:
-        for r, pk in group.peaks.items():
-            rep_matched_values.setdefault(r, []).append(pk.value)
-
-    replicate_medians: dict[int, float] = {
-        r: _median_float(rep_matched_values.get(r, [])) for r in rep_ids
-    }
-    positive_medians = [m for m in replicate_medians.values() if m > 0.0]
-    global_median = _median_float(positive_medians)
-
-    warned_zero_rep: set[int] = set()
-    warned_zero_global = False
-    for group in all_groups:
-        norm_map: dict[int, float] = {}
-        for r, pk in group.peaks.items():
-            rep_med = replicate_medians.get(r, 0.0)
-            if rep_med > 0.0 and global_median > 0.0:
-                norm_map[r] = pk.value * (global_median / rep_med)
-            elif global_median == 0.0:
-                if not warned_zero_global:
-                    logger.warning(
-                        "Global replicate median is 0.0; setting normalized values to 0.0."
-                    )
-                    warned_zero_global = True
-                norm_map[r] = 0.0
-            else:
-                if r not in warned_zero_rep:
-                    logger.warning(
-                        "Replicate %d has median 0.0; using raw value without median scaling.",
-                        r,
-                    )
-                    warned_zero_rep.add(r)
-                norm_map[r] = float(pk.value)
-        group.normalized_values = norm_map
-
-    global_median_distance = _median_float([float(g.median_distance) for g in all_groups])
-
-    # Replicate count histogram: 1 = orphans, 2..R = matched groups of size k.
-    max_rep_bin = max(len(rep_ids), max((g.num_replicates for g in all_groups), default=1))
-    replicate_count_hist: dict[int, int] = {k: 0 for k in range(1, max(2, max_rep_bin + 1))}
-    replicate_count_hist[1] = len(all_orphans)
-    for group in all_groups:
-        k = group.num_replicates
-        replicate_count_hist[k] = replicate_count_hist.get(k, 0) + 1
-
-    return RepMatchResult(
+    result, _ = _match_replicates_core(
+        replicates,
         method=method,
-        groups=all_groups,
-        orphans=all_orphans,
-        replicate_medians=replicate_medians,
-        replicate_files=rep_file_map,
-        global_median=global_median,
-        global_median_distance=global_median_distance,
-        replicate_count_hist=replicate_count_hist,
+        distance=distance,
+        distance_step=distance_step,
+        num_required=num_required,
+        low_limit=low_limit,
+        up_limit=up_limit,
+        strand_aware=strand_aware,
+        replicate_files=replicate_files,
+        normalization=normalization,
+        order_independent=order_independent,
+        max_span=max_span,
+        missing_as_zero=missing_as_zero,
+        estimate_fdr=estimate_fdr,
+        fdr_shift_bp=fdr_shift_bp,
     )
+    return result
 
 
 def _is_candidate_peak_file(path: Path) -> bool:
@@ -720,13 +1147,26 @@ def _group_strand(group: MatchedGroup) -> str:
     return "."
 
 
-def _write_key_file(result: RepMatchResult, output_path: Path) -> None:
+def _write_key_file(
+    result: RepMatchResult,
+    output_path: Path,
+    *,
+    scale_factors: Mapping[int, float] | None = None,
+) -> None:
     rep_ids = sorted(result.replicate_files.keys())
     matched_counts: dict[int, int] = {r: 0 for r in rep_ids}
     orphan_counts: dict[int, int] = {r: 0 for r in rep_ids}
+    inferred_scales: dict[int, float] = {}
     for group in result.groups:
-        for r in group.peaks:
+        for r, pk in group.peaks.items():
             matched_counts[r] = matched_counts.get(r, 0) + 1
+            if (
+                scale_factors is None
+                and r not in inferred_scales
+                and pk.value > 0.0
+                and r in group.normalized_values
+            ):
+                inferred_scales[r] = group.normalized_values[r] / pk.value
     for orphan in result.orphans:
         orphan_counts[orphan.replicate_id] = orphan_counts.get(orphan.replicate_id, 0) + 1
 
@@ -736,7 +1176,11 @@ def _write_key_file(result: RepMatchResult, output_path: Path) -> None:
         )
         for r in rep_ids:
             med = result.replicate_medians.get(r, 0.0)
-            if med > 0.0 and result.global_median > 0.0:
+            if scale_factors is not None and r in scale_factors:
+                scale = float(scale_factors[r])
+            elif r in inferred_scales:
+                scale = float(inferred_scales[r])
+            elif med > 0.0 and result.global_median > 0.0:
                 scale = result.global_median / med
             elif result.global_median == 0.0:
                 scale = 0.0
@@ -750,15 +1194,26 @@ def _write_key_file(result: RepMatchResult, output_path: Path) -> None:
         fh.write(f"# global_median_distance\t{result.global_median_distance:.4f}\n")
         fh.write(f"# total_groups\t{len(result.groups)}\n")
         fh.write(f"# total_orphans\t{len(result.orphans)}\n")
+        if result.null_shifted_groups is not None and result.empirical_fdr is not None:
+            fh.write(f"# null_shifted_groups\t{result.null_shifted_groups}\n")
+            fh.write(f"# empirical_spatial_fdr\t{result.empirical_fdr:.6f}\n")
 
 
-def _write_summary_file(result: RepMatchResult, output_path: Path, fmt: str) -> None:
+def _write_summary_file(
+    result: RepMatchResult,
+    output_path: Path,
+    fmt: str,
+    *,
+    strict_gff3: bool = False,
+) -> None:
     fmt_lower = fmt.lower()
     with output_path.open("w", encoding="utf-8") as fh:
         if fmt_lower in {"gff", "gff3"}:
+            if strict_gff3:
+                fh.write("##gff-version 3\n")
             for group in result.groups:
                 start = int(group.midpoint)
-                end = start + 1
+                end = start if strict_gff3 else start + 1
                 strand = _group_strand(group)
                 attrs = (
                     f"cw_distance={int(group.median_distance)};"
@@ -1014,7 +1469,8 @@ def _load_compact_replicates(
                             continue
                     strand_tok = cols[6].strip()
                     strand_str = strand_tok if strand_tok in {"+", "-", "."} else "."
-                    midpoint = (start + end) // 2
+                    idx_val = _parse_index_attr(cols[8])
+                    midpoint = idx_val if idx_val is not None else (start + end) // 2
                     distance = _parse_cw_distance(cols[8])
                 elif ncols >= 6:
                     try:
@@ -1291,6 +1747,91 @@ if _HAS_NUMBA:
             end -= 1
 
     @njit(cache=True)
+    def _nb_global_seed_less(
+        fa: int,
+        fb: int,
+        all_vals: NDArray[np.float64],
+        all_mids: NDArray[np.int64],
+        all_dists: NDArray[np.int32],
+        all_rep: NDArray[np.int32],
+    ) -> bool:
+        va = all_vals[fa]
+        vb = all_vals[fb]
+        if va != vb:
+            return va > vb
+        ma = all_mids[fa]
+        mb = all_mids[fb]
+        if ma != mb:
+            return ma < mb
+        da = all_dists[fa]
+        db = all_dists[fb]
+        if da != db:
+            return da < db
+        ra = all_rep[fa]
+        rb = all_rep[fb]
+        if ra != rb:
+            return ra < rb
+        return fa < fb
+
+    @njit(cache=True)
+    def _nb_heapsort_global_seeds(
+        fidxs: NDArray[np.int64],
+        count: int,
+        all_vals: NDArray[np.float64],
+        all_mids: NDArray[np.int64],
+        all_dists: NDArray[np.int32],
+        all_rep: NDArray[np.int32],
+    ) -> None:
+        if count <= 1:
+            return
+        start = (count - 2) >> 1
+        while start >= 0:
+            root = start
+            while True:
+                child = (root << 1) + 1
+                if child >= count:
+                    break
+                if child + 1 < count and _nb_global_seed_less(
+                    fidxs[child], fidxs[child + 1], all_vals, all_mids, all_dists, all_rep
+                ):
+                    child += 1
+                if _nb_global_seed_less(
+                    fidxs[root], fidxs[child], all_vals, all_mids, all_dists, all_rep
+                ):
+                    tmp = fidxs[root]
+                    fidxs[root] = fidxs[child]
+                    fidxs[child] = tmp
+                    root = child
+                else:
+                    break
+            start -= 1
+
+        end = count - 1
+        while end > 0:
+            tmp = fidxs[end]
+            fidxs[end] = fidxs[0]
+            fidxs[0] = tmp
+            root = 0
+            while True:
+                child = (root << 1) + 1
+                if child >= end:
+                    break
+                if child + 1 < end and _nb_global_seed_less(
+                    fidxs[child], fidxs[child + 1], all_vals, all_mids, all_dists, all_rep
+                ):
+                    child += 1
+                if _nb_global_seed_less(
+                    fidxs[root], fidxs[child], all_vals, all_mids, all_dists, all_rep
+                ):
+                    tmp2 = fidxs[root]
+                    fidxs[root] = fidxs[child]
+                    fidxs[child] = tmp2
+                    root = child
+                else:
+                    break
+            end -= 1
+
+    @njit(cache=True)
     def _nb_find_best(
         r: int,
         rep_offsets: NDArray[np.int64],
@@ -1302,6 +1843,8 @@ if _HAS_NUMBA:
         ref_mid: int,
         method_id: int,
     ) -> int:
+        if lo > hi:
+            return -1
         base = rep_offsets[r]
         n_r = rep_offsets[r + 1] - base
         if n_r == 0:
@@ -1358,6 +1901,8 @@ if _HAS_NUMBA:
         steps: NDArray[np.int64],
         num_required: int,
         method_id: int,
+        order_independent: bool,
+        max_span: int,
     ) -> tuple[
         NDArray[np.int64],
         NDArray[np.float64],
@@ -1415,6 +1960,18 @@ if _HAS_NUMBA:
             rem_buf = np.empty(num_reps, dtype=np.int64)
             next_rem_buf = np.empty(num_reps, dtype=np.int64)
 
+            if order_independent:
+                all_rep = np.empty(n_part, dtype=np.int32)
+                for r in range(num_reps):
+                    b_r = rep_offsets[r]
+                    e_r = rep_offsets[r + 1]
+                    for fi in range(b_r, e_r):
+                        all_rep[fi] = r
+                pool_buf = np.empty(n_part, dtype=np.int64)
+            else:
+                all_rep = np.empty(0, dtype=np.int32)
+                pool_buf = np.empty(0, dtype=np.int64)
+
             for step_i in range(steps.size):
                 d = steps[step_i]
 
@@ -1443,104 +2000,125 @@ if _HAS_NUMBA:
                             chosen_mids[chosen_count] = pm
                             chosen_count += 1
 
-                    while rem_count > 0:
-                        added_any = False
-                        next_rem_count = 0
-                        for mi in range(rem_count):
-                            r = rem_buf[mi]
-                            ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
-                            best_idx = _nb_find_best(
-                                r,
-                                rep_offsets,
-                                all_mids,
-                                all_vals,
-                                parent,
-                                min_mid - d,
-                                max_mid + d,
-                                ref_mid,
-                                method_id,
-                            )
-                            if best_idx >= 0:
-                                fidx = rep_offsets[r] + best_idx
-                                grp_idx[g, r] = fidx
-                                _nb_consume(r, rep_offsets, alive, parent, best_idx)
-                                pm = all_mids[fidx]
-                                chosen_mids[chosen_count] = pm
-                                chosen_count += 1
-                                if pm < min_mid:
-                                    min_mid = pm
-                                if pm > max_mid:
-                                    max_mid = pm
-                                added_any = True
-                            else:
-                                next_rem_buf[next_rem_count] = r
-                                next_rem_count += 1
-                        if not added_any:
-                            break
-                        for k in range(next_rem_count):
-                            rem_buf[k] = next_rem_buf[k]
-                        rem_count = next_rem_count
-
-                # 2. Seed new groups from each main replicate in sorted order.
-                for main_pos in range(n_active):
-                    if n_active - main_pos < num_required:
-                        break
-                    main_rep = active_reps[main_pos]
-                    main_base = rep_offsets[main_rep]
-                    main_n = rep_offsets[main_rep + 1] - main_base
-                    main_p_base = main_base + main_rep
-
-                    n_alive = 0
-                    idx = _nb_find_next(parent, main_p_base, 0)
-                    while idx < main_n:
-                        seed_buf[n_alive] = idx
-                        n_alive += 1
-                        idx = _nb_find_next(parent, main_p_base, idx + 1)
-
-                    if n_alive == 0:
-                        continue
-
-                    _nb_heapsort_seeds(seed_buf, n_alive, main_base, all_vals, all_mids)
-
-                    for si in range(n_alive):
-                        seed_idx = seed_buf[si]
-                        if alive[main_base + seed_idx] == 0:
-                            continue
-
-                        for ri in range(main_pos, n_active):
-                            chosen_idx[active_reps[ri]] = -1
-                        chosen_idx[main_rep] = seed_idx
-                        seed_mid = all_mids[main_base + seed_idx]
-                        chosen_mids[0] = seed_mid
-                        chosen_count = 1
-                        min_mid = seed_mid
-                        max_mid = seed_mid
-
-                        rem_count = 0
-                        for ri in range(main_pos + 1, n_active):
-                            rem_buf[rem_count] = active_reps[ri]
-                            rem_count += 1
-
+                    if order_independent:
                         while rem_count > 0:
-                            added_any = False
-                            next_rem_count = 0
+                            ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
+                            lo = min_mid - d
+                            hi = max_mid + d
+                            if max_span >= 0:
+                                lo_s = max_mid - max_span
+                                if lo_s > lo:
+                                    lo = lo_s
+                                hi_s = min_mid + max_span
+                                if hi_s < hi:
+                                    hi = hi_s
+
+                            best_mi = -1
+                            best_r = -1
+                            best_local = -1
+                            best_k0 = 0.0
+                            best_k1 = 0.0
+                            best_mid = 0
+                            best_dist = 0
                             for mi in range(rem_count):
-                                other_rep = rem_buf[mi]
-                                ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
-                                best_idx = _nb_find_best(
-                                    other_rep,
+                                r = rem_buf[mi]
+                                cand = _nb_find_best(
+                                    r,
                                     rep_offsets,
                                     all_mids,
                                     all_vals,
                                     parent,
-                                    min_mid - d,
-                                    max_mid + d,
+                                    lo,
+                                    hi,
+                                    ref_mid,
+                                    method_id,
+                                )
+                                if cand < 0:
+                                    continue
+                                cfidx = rep_offsets[r] + cand
+                                pm = all_mids[cfidx]
+                                pv = all_vals[cfidx]
+                                pd = int(all_dists[cfidx])
+                                dist = pm - ref_mid
+                                if dist < 0:
+                                    dist = -dist
+                                if method_id == 0:
+                                    k0 = float(dist)
+                                    k1 = -pv
+                                else:
+                                    k0 = -pv
+                                    k1 = float(dist)
+                                if best_mi < 0 or (
+                                    k0 < best_k0
+                                    or (k0 == best_k0 and k1 < best_k1)
+                                    or (k0 == best_k0 and k1 == best_k1 and pm < best_mid)
+                                    or (
+                                        k0 == best_k0
+                                        and k1 == best_k1
+                                        and pm == best_mid
+                                        and pd < best_dist
+                                    )
+                                    or (
+                                        k0 == best_k0
+                                        and k1 == best_k1
+                                        and pm == best_mid
+                                        and pd == best_dist
+                                        and r < best_r
+                                    )
+                                ):
+                                    best_mi = mi
+                                    best_r = r
+                                    best_local = cand
+                                    best_k0 = k0
+                                    best_k1 = k1
+                                    best_mid = pm
+                                    best_dist = pd
+                            if best_mi < 0:
+                                break
+                            fidx = rep_offsets[best_r] + best_local
+                            grp_idx[g, best_r] = fidx
+                            _nb_consume(best_r, rep_offsets, alive, parent, best_local)
+                            pm = all_mids[fidx]
+                            chosen_mids[chosen_count] = pm
+                            chosen_count += 1
+                            if pm < min_mid:
+                                min_mid = pm
+                            if pm > max_mid:
+                                max_mid = pm
+                            rem_count -= 1
+                            rem_buf[best_mi] = rem_buf[rem_count]
+                    else:
+                        while rem_count > 0:
+                            added_any = False
+                            next_rem_count = 0
+                            for mi in range(rem_count):
+                                r = rem_buf[mi]
+                                ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
+                                lo = min_mid - d
+                                hi = max_mid + d
+                                if max_span >= 0:
+                                    lo_s = max_mid - max_span
+                                    if lo_s > lo:
+                                        lo = lo_s
+                                    hi_s = min_mid + max_span
+                                    if hi_s < hi:
+                                        hi = hi_s
+                                best_idx = _nb_find_best(
+                                    r,
+                                    rep_offsets,
+                                    all_mids,
+                                    all_vals,
+                                    parent,
+                                    lo,
+                                    hi,
                                     ref_mid,
                                     method_id,
                                 )
                                 if best_idx >= 0:
-                                    chosen_idx[other_rep] = best_idx
-                                    pm = all_mids[rep_offsets[other_rep] + best_idx]
+                                    fidx = rep_offsets[r] + best_idx
+                                    grp_idx[g, r] = fidx
+                                    _nb_consume(r, rep_offsets, alive, parent, best_idx)
+                                    pm = all_mids[fidx]
                                     chosen_mids[chosen_count] = pm
                                     chosen_count += 1
                                     if pm < min_mid:
@@ -1549,13 +2127,140 @@ if _HAS_NUMBA:
                                         max_mid = pm
                                     added_any = True
                                 else:
-                                    next_rem_buf[next_rem_count] = other_rep
+                                    next_rem_buf[next_rem_count] = r
                                     next_rem_count += 1
                             if not added_any:
                                 break
                             for k in range(next_rem_count):
                                 rem_buf[k] = next_rem_buf[k]
                             rem_count = next_rem_count
+
+                # 2. Seed new groups.
+                if order_independent:
+                    n_pool = 0
+                    for ai in range(n_active):
+                        r = active_reps[ai]
+                        base = rep_offsets[r]
+                        n_r = rep_offsets[r + 1] - base
+                        p_base = base + r
+                        idx = _nb_find_next(parent, p_base, 0)
+                        while idx < n_r:
+                            pool_buf[n_pool] = base + idx
+                            n_pool += 1
+                            idx = _nb_find_next(parent, p_base, idx + 1)
+
+                    if n_pool > 1:
+                        _nb_heapsort_global_seeds(
+                            pool_buf, n_pool, all_vals, all_mids, all_dists, all_rep
+                        )
+
+                    for si in range(n_pool):
+                        seed_fidx = pool_buf[si]
+                        if alive[seed_fidx] == 0:
+                            continue
+                        seed_rep = int(all_rep[seed_fidx])
+                        seed_local = seed_fidx - rep_offsets[seed_rep]
+
+                        for ai in range(n_active):
+                            chosen_idx[active_reps[ai]] = -1
+                        chosen_idx[seed_rep] = seed_local
+                        seed_mid = all_mids[seed_fidx]
+                        chosen_mids[0] = seed_mid
+                        chosen_count = 1
+                        min_mid = seed_mid
+                        max_mid = seed_mid
+
+                        rem_count = 0
+                        for ai in range(n_active):
+                            r = active_reps[ai]
+                            if r != seed_rep:
+                                rem_buf[rem_count] = r
+                                rem_count += 1
+
+                        while rem_count > 0:
+                            ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
+                            lo = min_mid - d
+                            hi = max_mid + d
+                            if max_span >= 0:
+                                lo_s = max_mid - max_span
+                                if lo_s > lo:
+                                    lo = lo_s
+                                hi_s = min_mid + max_span
+                                if hi_s < hi:
+                                    hi = hi_s
+
+                            best_mi = -1
+                            best_r = -1
+                            best_local = -1
+                            best_k0 = 0.0
+                            best_k1 = 0.0
+                            best_mid = 0
+                            best_dist = 0
+                            for mi in range(rem_count):
+                                other_rep = rem_buf[mi]
+                                cand = _nb_find_best(
+                                    other_rep,
+                                    rep_offsets,
+                                    all_mids,
+                                    all_vals,
+                                    parent,
+                                    lo,
+                                    hi,
+                                    ref_mid,
+                                    method_id,
+                                )
+                                if cand < 0:
+                                    continue
+                                cfidx = rep_offsets[other_rep] + cand
+                                pm = all_mids[cfidx]
+                                pv = all_vals[cfidx]
+                                pd = int(all_dists[cfidx])
+                                dist = pm - ref_mid
+                                if dist < 0:
+                                    dist = -dist
+                                if method_id == 0:
+                                    k0 = float(dist)
+                                    k1 = -pv
+                                else:
+                                    k0 = -pv
+                                    k1 = float(dist)
+                                if best_mi < 0 or (
+                                    k0 < best_k0
+                                    or (k0 == best_k0 and k1 < best_k1)
+                                    or (k0 == best_k0 and k1 == best_k1 and pm < best_mid)
+                                    or (
+                                        k0 == best_k0
+                                        and k1 == best_k1
+                                        and pm == best_mid
+                                        and pd < best_dist
+                                    )
+                                    or (
+                                        k0 == best_k0
+                                        and k1 == best_k1
+                                        and pm == best_mid
+                                        and pd == best_dist
+                                        and other_rep < best_r
+                                    )
+                                ):
+                                    best_mi = mi
+                                    best_r = other_rep
+                                    best_local = cand
+                                    best_k0 = k0
+                                    best_k1 = k1
+                                    best_mid = pm
+                                    best_dist = pd
+                            if best_mi < 0:
+                                break
+                            chosen_idx[best_r] = best_local
+                            pm = all_mids[rep_offsets[best_r] + best_local]
+                            chosen_mids[chosen_count] = pm
+                            chosen_count += 1
+                            if pm < min_mid:
+                                min_mid = pm
+                            if pm > max_mid:
+                                max_mid = pm
+                            rem_count -= 1
+                            rem_buf[best_mi] = rem_buf[rem_count]
 
                         if chosen_count >= num_required:
                             if n_groups == cap:
@@ -1571,13 +2276,119 @@ if _HAS_NUMBA:
 
                             for rj in range(num_reps):
                                 grp_idx[n_groups, rj] = -1
-                            for ri in range(main_pos, n_active):
-                                r = active_reps[ri]
+                            for ai in range(n_active):
+                                r = active_reps[ai]
                                 c_idx = chosen_idx[r]
                                 if c_idx >= 0:
                                     _nb_consume(r, rep_offsets, alive, parent, c_idx)
                                     grp_idx[n_groups, r] = rep_offsets[r] + c_idx
                             n_groups += 1
+                else:
+                    for main_pos in range(n_active):
+                        if n_active - main_pos < num_required:
+                            break
+                        main_rep = active_reps[main_pos]
+                        main_base = rep_offsets[main_rep]
+                        main_n = rep_offsets[main_rep + 1] - main_base
+                        main_p_base = main_base + main_rep
+
+                        n_alive = 0
+                        idx = _nb_find_next(parent, main_p_base, 0)
+                        while idx < main_n:
+                            seed_buf[n_alive] = idx
+                            n_alive += 1
+                            idx = _nb_find_next(parent, main_p_base, idx + 1)
+
+                        if n_alive == 0:
+                            continue
+
+                        _nb_heapsort_seeds(seed_buf, n_alive, main_base, all_vals, all_mids)
+
+                        for si in range(n_alive):
+                            seed_idx = seed_buf[si]
+                            if alive[main_base + seed_idx] == 0:
+                                continue
+
+                            for ri in range(main_pos, n_active):
+                                chosen_idx[active_reps[ri]] = -1
+                            chosen_idx[main_rep] = seed_idx
+                            seed_mid = all_mids[main_base + seed_idx]
+                            chosen_mids[0] = seed_mid
+                            chosen_count = 1
+                            min_mid = seed_mid
+                            max_mid = seed_mid
+
+                            rem_count = 0
+                            for ri in range(main_pos + 1, n_active):
+                                rem_buf[rem_count] = active_reps[ri]
+                                rem_count += 1
+
+                            while rem_count > 0:
+                                added_any = False
+                                next_rem_count = 0
+                                for mi in range(rem_count):
+                                    other_rep = rem_buf[mi]
+                                    ref_mid = _nb_median_int(chosen_mids, chosen_count, sort_mids)
+                                    lo = min_mid - d
+                                    hi = max_mid + d
+                                    if max_span >= 0:
+                                        lo_s = max_mid - max_span
+                                        if lo_s > lo:
+                                            lo = lo_s
+                                        hi_s = min_mid + max_span
+                                        if hi_s < hi:
+                                            hi = hi_s
+                                    best_idx = _nb_find_best(
+                                        other_rep,
+                                        rep_offsets,
+                                        all_mids,
+                                        all_vals,
+                                        parent,
+                                        lo,
+                                        hi,
+                                        ref_mid,
+                                        method_id,
+                                    )
+                                    if best_idx >= 0:
+                                        chosen_idx[other_rep] = best_idx
+                                        pm = all_mids[rep_offsets[other_rep] + best_idx]
+                                        chosen_mids[chosen_count] = pm
+                                        chosen_count += 1
+                                        if pm < min_mid:
+                                            min_mid = pm
+                                        if pm > max_mid:
+                                            max_mid = pm
+                                        added_any = True
+                                    else:
+                                        next_rem_buf[next_rem_count] = other_rep
+                                        next_rem_count += 1
+                                if not added_any:
+                                    break
+                                for k in range(next_rem_count):
+                                    rem_buf[k] = next_rem_buf[k]
+                                rem_count = next_rem_count
+
+                            if chosen_count >= num_required:
+                                if n_groups == cap:
+                                    new_cap = cap * 2
+                                    if max_possible > cap and new_cap > max_possible:
+                                        new_cap = max_possible
+                                    new_grp = np.full((new_cap, num_reps), -1, dtype=np.int32)
+                                    for gi in range(n_groups):
+                                        for rj in range(num_reps):
+                                            new_grp[gi, rj] = grp_idx[gi, rj]
+                                    grp_idx = new_grp
+                                    cap = new_cap
+
+                                for rj in range(num_reps):
+                                    grp_idx[n_groups, rj] = -1
+                                for ri in range(main_pos, n_active):
+                                    r = active_reps[ri]
+                                    c_idx = chosen_idx[r]
+                                    if c_idx >= 0:
+                                        _nb_consume(r, rep_offsets, alive, parent, c_idx)
+                                        grp_idx[n_groups, r] = rep_offsets[r] + c_idx
+                                n_groups += 1
 
         # Materialize exact compact group arrays + per-group summary stats.
         grp_mid = np.full((n_groups, num_reps), -1, dtype=np.int64)
@@ -1685,6 +2496,7 @@ if _HAS_NUMBA:
     def _nb_compute_group_norm_values(
         grp_val: NDArray[np.float64],
         scales: NDArray[np.float64],
+        missing_as_zero: bool,
     ) -> NDArray[np.float64]:
         n_groups = grp_val.shape[0]
         num_reps = grp_val.shape[1]
@@ -1699,6 +2511,9 @@ if _HAS_NUMBA:
                     sc = scales[r]
                     buf[cnt] = 0.0 if sc == 0.0 else (v * sc)
                     cnt += 1
+                elif missing_as_zero:
+                    buf[cnt] = 0.0
+                    cnt += 1
             out[g] = _nb_median_float(buf, cnt, scratch)
         return out
 
@@ -1712,6 +2527,8 @@ def _match_partition_python(
     steps: NDArray[np.int64],
     num_required: int,
     method_id: int,
+    order_independent: bool = False,
+    max_span: int = -1,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.float64],
@@ -1735,6 +2552,7 @@ def _match_partition_python(
     dists_list = all_dists.tolist()
     strands_list = all_strands.tolist()
     offsets_list = rep_offsets.tolist()
+    max_span_opt: int | None = None if max_span < 0 else max_span
 
     active_reps: list[int] = []
     rep_mids_slices: dict[int, list[int]] = {}
@@ -1769,6 +2587,8 @@ def _match_partition_python(
             parent_map[r][idx] = _find_next(r, idx + 1)
 
     def _find_best(r: int, lo: int, hi: int, ref_mid: int) -> int:
+        if lo > hi:
+            return -1
         b = offsets_list[r]
         rmids = rep_mids_slices[r]
         n_r = len(rmids)
@@ -1793,78 +2613,127 @@ def _match_partition_python(
             for row in groups_fidx:
                 missing = [r for r in active_reps if row[r] < 0]
                 present_mids = [mids_list[row[r]] for r in active_reps if row[r] >= 0]
-                while missing:
-                    added_any = False
-                    still_missing: list[int] = []
-                    min_mid = min(present_mids)
-                    max_mid = max(present_mids)
-                    for r in missing:
-                        ref_mid = _median_int(present_mids)
-                        best_idx = _find_best(r, min_mid - d, max_mid + d, ref_mid)
-                        if best_idx >= 0:
-                            fidx = offsets_list[r] + best_idx
-                            row[r] = fidx
-                            _consume(r, best_idx)
-                            pm = mids_list[fidx]
-                            present_mids.append(pm)
-                            if pm < min_mid:
-                                min_mid = pm
-                            if pm > max_mid:
-                                max_mid = pm
-                            added_any = True
-                        else:
-                            still_missing.append(r)
-                    if not added_any:
-                        break
-                    missing = still_missing
-
-            n_active = len(active_reps)
-            for main_pos, main_rep in enumerate(active_reps):
-                if n_active - main_pos < num_required:
-                    break
-                main_base = offsets_list[main_rep]
-                n_r = len(rep_mids_slices[main_rep])
-                alive_idxs: list[int] = []
-                idx = _find_next(main_rep, 0)
-                while idx < n_r:
-                    alive_idxs.append(idx)
-                    idx = _find_next(main_rep, idx + 1)
-                if not alive_idxs:
+                if not missing:
                     continue
-                alive_idxs.sort(
-                    key=lambda i: (-vals_list[main_base + i], mids_list[main_base + i], i)
-                )
-                other_template = active_reps[main_pos + 1 :]
-
-                for seed_idx in alive_idxs:
-                    if not alive_map[main_rep][seed_idx]:
-                        continue
-                    seed_mid = mids_list[main_base + seed_idx]
-                    chosen: dict[int, int] = {main_rep: seed_idx}
-                    chosen_mids = [seed_mid]
-                    min_mid = seed_mid
-                    max_mid = seed_mid
-                    remaining = list(other_template)
-                    while remaining:
+                min_mid = min(present_mids)
+                max_mid = max(present_mids)
+                if order_independent:
+                    while missing:
+                        ref_mid = _median_int(present_mids)
+                        lo, hi = _span_window(min_mid, max_mid, d, max_span_opt)
+                        best_r = -1
+                        best_local = -1
+                        best_key5: tuple[float, float, int, int, int] | None = None
+                        for r in missing:
+                            cand = _find_best(r, lo, hi, ref_mid)
+                            if cand < 0:
+                                continue
+                            fidx = offsets_list[r] + cand
+                            pm = mids_list[fidx]
+                            pv = vals_list[fidx]
+                            pd = dists_list[fidx]
+                            dist = float(abs(pm - ref_mid))
+                            key5 = (
+                                (dist, -pv, pm, pd, r)
+                                if method_id == 0
+                                else (-pv, dist, pm, pd, r)
+                            )
+                            if best_key5 is None or key5 < best_key5:
+                                best_key5 = key5
+                                best_r = r
+                                best_local = cand
+                        if best_r < 0:
+                            break
+                        fidx = offsets_list[best_r] + best_local
+                        row[best_r] = fidx
+                        _consume(best_r, best_local)
+                        pm = mids_list[fidx]
+                        present_mids.append(pm)
+                        if pm < min_mid:
+                            min_mid = pm
+                        if pm > max_mid:
+                            max_mid = pm
+                        missing.remove(best_r)
+                else:
+                    while missing:
                         added_any = False
-                        next_remaining: list[int] = []
-                        for other_rep in remaining:
-                            ref_mid = _median_int(chosen_mids)
-                            best_idx = _find_best(other_rep, min_mid - d, max_mid + d, ref_mid)
+                        still_missing: list[int] = []
+                        for r in missing:
+                            ref_mid = _median_int(present_mids)
+                            lo, hi = _span_window(min_mid, max_mid, d, max_span_opt)
+                            best_idx = _find_best(r, lo, hi, ref_mid)
                             if best_idx >= 0:
-                                chosen[other_rep] = best_idx
-                                pm = mids_list[offsets_list[other_rep] + best_idx]
-                                chosen_mids.append(pm)
+                                fidx = offsets_list[r] + best_idx
+                                row[r] = fidx
+                                _consume(r, best_idx)
+                                pm = mids_list[fidx]
+                                present_mids.append(pm)
                                 if pm < min_mid:
                                     min_mid = pm
                                 if pm > max_mid:
                                     max_mid = pm
                                 added_any = True
                             else:
-                                next_remaining.append(other_rep)
+                                still_missing.append(r)
                         if not added_any:
                             break
-                        remaining = next_remaining
+                        missing = still_missing
+
+            if order_independent:
+                pooled: list[tuple[float, int, int, int, int]] = []
+                for r in active_reps:
+                    b = offsets_list[r]
+                    n_r = len(rep_mids_slices[r])
+                    idx = _find_next(r, 0)
+                    while idx < n_r:
+                        fidx = b + idx
+                        pooled.append((-vals_list[fidx], mids_list[fidx], dists_list[fidx], r, idx))
+                        idx = _find_next(r, idx + 1)
+                pooled.sort()
+
+                for _, _, _, seed_rep, seed_idx in pooled:
+                    if not alive_map[seed_rep][seed_idx]:
+                        continue
+                    seed_mid = mids_list[offsets_list[seed_rep] + seed_idx]
+                    chosen: dict[int, int] = {seed_rep: seed_idx}
+                    chosen_mids = [seed_mid]
+                    min_mid = seed_mid
+                    max_mid = seed_mid
+                    remaining = [r for r in active_reps if r != seed_rep]
+                    while remaining:
+                        ref_mid = _median_int(chosen_mids)
+                        lo, hi = _span_window(min_mid, max_mid, d, max_span_opt)
+                        best_r = -1
+                        best_local = -1
+                        best_key5 = None
+                        for other_rep in remaining:
+                            cand = _find_best(other_rep, lo, hi, ref_mid)
+                            if cand < 0:
+                                continue
+                            fidx = offsets_list[other_rep] + cand
+                            pm = mids_list[fidx]
+                            pv = vals_list[fidx]
+                            pd = dists_list[fidx]
+                            dist = float(abs(pm - ref_mid))
+                            key5 = (
+                                (dist, -pv, pm, pd, other_rep)
+                                if method_id == 0
+                                else (-pv, dist, pm, pd, other_rep)
+                            )
+                            if best_key5 is None or key5 < best_key5:
+                                best_key5 = key5
+                                best_r = other_rep
+                                best_local = cand
+                        if best_r < 0:
+                            break
+                        chosen[best_r] = best_local
+                        pm = mids_list[offsets_list[best_r] + best_local]
+                        chosen_mids.append(pm)
+                        if pm < min_mid:
+                            min_mid = pm
+                        if pm > max_mid:
+                            max_mid = pm
+                        remaining.remove(best_r)
 
                     if len(chosen) >= num_required:
                         row = [-1] * num_reps
@@ -1872,6 +2741,62 @@ def _match_partition_python(
                             _consume(r, c_idx)
                             row[r] = offsets_list[r] + c_idx
                         groups_fidx.append(row)
+            else:
+                n_active = len(active_reps)
+                for main_pos, main_rep in enumerate(active_reps):
+                    if n_active - main_pos < num_required:
+                        break
+                    main_base = offsets_list[main_rep]
+                    n_r = len(rep_mids_slices[main_rep])
+                    alive_idxs: list[int] = []
+                    idx = _find_next(main_rep, 0)
+                    while idx < n_r:
+                        alive_idxs.append(idx)
+                        idx = _find_next(main_rep, idx + 1)
+                    if not alive_idxs:
+                        continue
+                    alive_idxs.sort(
+                        key=lambda i: (-vals_list[main_base + i], mids_list[main_base + i], i)
+                    )
+                    other_template = active_reps[main_pos + 1 :]
+
+                    for seed_idx in alive_idxs:
+                        if not alive_map[main_rep][seed_idx]:
+                            continue
+                        seed_mid = mids_list[main_base + seed_idx]
+                        chosen = {main_rep: seed_idx}
+                        chosen_mids = [seed_mid]
+                        min_mid = seed_mid
+                        max_mid = seed_mid
+                        remaining = list(other_template)
+                        while remaining:
+                            added_any = False
+                            next_remaining: list[int] = []
+                            for other_rep in remaining:
+                                ref_mid = _median_int(chosen_mids)
+                                lo, hi = _span_window(min_mid, max_mid, d, max_span_opt)
+                                best_idx = _find_best(other_rep, lo, hi, ref_mid)
+                                if best_idx >= 0:
+                                    chosen[other_rep] = best_idx
+                                    pm = mids_list[offsets_list[other_rep] + best_idx]
+                                    chosen_mids.append(pm)
+                                    if pm < min_mid:
+                                        min_mid = pm
+                                    if pm > max_mid:
+                                        max_mid = pm
+                                    added_any = True
+                                else:
+                                    next_remaining.append(other_rep)
+                            if not added_any:
+                                break
+                            remaining = next_remaining
+
+                        if len(chosen) >= num_required:
+                            row = [-1] * num_reps
+                            for r, c_idx in chosen.items():
+                                _consume(r, c_idx)
+                                row[r] = offsets_list[r] + c_idx
+                            groups_fidx.append(row)
 
     n_groups = len(groups_fidx)
     grp_mid = np.full((n_groups, num_reps), -1, dtype=np.int64)
@@ -1952,11 +2877,13 @@ def _match_partition_python(
 def _compute_group_norm_values(
     grp_val: NDArray[np.float64],
     scales: NDArray[np.float64],
+    *,
+    missing_as_zero: bool = False,
 ) -> NDArray[np.float64]:
     if grp_val.shape[0] == 0:
         return np.empty(0, dtype=np.float64)
     if _HAS_NUMBA:
-        return _nb_compute_group_norm_values(grp_val, scales)
+        return _nb_compute_group_norm_values(grp_val, scales, missing_as_zero)
     n_groups, num_reps = grp_val.shape
     out = np.empty(n_groups, dtype=np.float64)
     scales_list = scales.tolist()
@@ -1969,6 +2896,8 @@ def _compute_group_norm_values(
             if not math.isnan(v):
                 sc = scales_list[r]
                 norm_vals.append(0.0 if sc == 0.0 else (v * sc))
+            elif missing_as_zero:
+                norm_vals.append(0.0)
         out[g] = _median_float(norm_vals)
     return out
 
@@ -1985,7 +2914,7 @@ def _median_float_inplace(arr: NDArray[np.float64]) -> float:
     return float((arr[mid - 1] + arr[mid]) * 0.5)
 
 
-def _median_int32_as_float_inplace(arr: NDArray[np.int32]) -> float:
+def _median_int64_as_float_inplace(arr: NDArray[np.int64]) -> float:
     n = int(arr.size)
     if n == 0:
         return 0.0
@@ -1995,6 +2924,116 @@ def _median_int32_as_float_inplace(arr: NDArray[np.int32]) -> float:
         return float(arr[mid])
     arr.partition((mid - 1, mid))
     return (float(arr[mid - 1]) + float(arr[mid])) * 0.5
+
+
+def _complete_positive_mask(grp_val: NDArray[np.float64]) -> NDArray[np.bool_]:
+    return np.all(np.where(np.isnan(grp_val), -1.0, grp_val) > 0.0, axis=1)
+
+
+def _compute_pairwise_edges_from_blocks(
+    blocks: Sequence[_ChromMatchBlock],
+    num_reps: int,
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], float]]:
+    pair_chunks: dict[tuple[int, int], list[NDArray[np.float64]]] = defaultdict(list)
+    for blk in blocks:
+        gv = blk.grp_val
+        if gv.shape[0] == 0:
+            continue
+        for a in range(num_reps):
+            ca = gv[:, a]
+            va_ok = np.where(np.isnan(ca), -1.0, ca) > 0.0
+            if not np.any(va_ok):
+                continue
+            for b_idx in range(a + 1, num_reps):
+                cb = gv[:, b_idx]
+                both = va_ok & (np.where(np.isnan(cb), -1.0, cb) > 0.0)
+                if np.any(both):
+                    pair_chunks[(a, b_idx)].append(np.log(ca[both]) - np.log(cb[both]))
+
+    pair_weights: dict[tuple[int, int], int] = {}
+    pair_deltas: dict[tuple[int, int], float] = {}
+    for pair_key, chunks in pair_chunks.items():
+        merged = chunks[0].copy() if len(chunks) == 1 else np.concatenate(chunks)
+        pair_weights[pair_key] = int(merged.size)
+        pair_deltas[pair_key] = _median_float_inplace(merged)
+        del merged
+    return pair_weights, pair_deltas
+
+
+def _compute_pairwise_edges_from_npz_files(
+    chrom_grp_files: Sequence[tuple[str, Path]],
+    num_reps: int,
+    spool_dir: Path,
+    total_groups: int,
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], float]]:
+    use_disk = total_groups > 500_000
+    pair_weights: dict[tuple[int, int], int] = {}
+    pair_deltas: dict[tuple[int, int], float] = {}
+
+    if not use_disk:
+        pair_chunks: dict[tuple[int, int], list[NDArray[np.float64]]] = defaultdict(list)
+        for _, npz_path in chrom_grp_files:
+            with np.load(npz_path) as npz:
+                gv = npz["grp_val"]
+            if gv.shape[0] == 0:
+                continue
+            for a in range(num_reps):
+                ca = gv[:, a]
+                va_ok = np.where(np.isnan(ca), -1.0, ca) > 0.0
+                if not np.any(va_ok):
+                    continue
+                for b_idx in range(a + 1, num_reps):
+                    cb = gv[:, b_idx]
+                    both = va_ok & (np.where(np.isnan(cb), -1.0, cb) > 0.0)
+                    if np.any(both):
+                        pair_chunks[(a, b_idx)].append(np.log(ca[both]) - np.log(cb[both]))
+        for pair_key, chunks in pair_chunks.items():
+            merged = chunks[0].copy() if len(chunks) == 1 else np.concatenate(chunks)
+            pair_weights[pair_key] = int(merged.size)
+            pair_deltas[pair_key] = _median_float_inplace(merged)
+            del merged
+        return pair_weights, pair_deltas
+
+    pair_paths: dict[tuple[int, int], Path] = {}
+    pair_counts: dict[tuple[int, int], int] = defaultdict(int)
+    try:
+        for _, npz_path in chrom_grp_files:
+            with np.load(npz_path) as npz:
+                gv = npz["grp_val"]
+            if gv.shape[0] == 0:
+                continue
+            for a in range(num_reps):
+                ca = gv[:, a]
+                va_ok = np.where(np.isnan(ca), -1.0, ca) > 0.0
+                if not np.any(va_ok):
+                    continue
+                for b_idx in range(a + 1, num_reps):
+                    cb = gv[:, b_idx]
+                    both = va_ok & (np.where(np.isnan(cb), -1.0, cb) > 0.0)
+                    cnt = int(np.count_nonzero(both))
+                    if cnt > 0:
+                        key = (a, b_idx)
+                        p = pair_paths.get(key)
+                        if p is None:
+                            p = spool_dir / f"pair_lr_{a}_{b_idx}.bin"
+                            pair_paths[key] = p
+                        lr = (np.log(ca[both]) - np.log(cb[both])).astype(np.float64, copy=False)
+                        with p.open("ab") as pfh:
+                            lr.tofile(pfh)
+                        pair_counts[key] += cnt
+
+        for key, p in pair_paths.items():
+            cnt = pair_counts[key]
+            if cnt > 0 and p.exists():
+                arr = np.fromfile(p, dtype=np.float64)
+                pair_weights[key] = int(arr.size)
+                pair_deltas[key] = _median_float_inplace(arr)
+                del arr
+    finally:
+        for p in pair_paths.values():
+            p.unlink(missing_ok=True)
+
+    return pair_weights, pair_deltas
 
 
 def _compute_compact_scales(
@@ -2037,10 +3076,15 @@ def _match_compact_partitions(
     distance_step: int,
     num_required: int,
     release_partitions: bool,
-) -> list[_ChromMatchBlock]:
+    order_independent: bool = False,
+    max_span: int | None = None,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
+) -> tuple[list[_ChromMatchBlock], int]:
     """Run compact multi-replicate matching grouped by natural chromosome order."""
     steps_arr = np.asarray(_distance_schedule(distance, distance_step), dtype=np.int64)
     method_id = 0 if method == "closest" else 1
+    max_span_val = -1 if max_span is None else int(max_span)
     match_fn = _match_partition_numba if _HAS_NUMBA else _match_partition_python
 
     by_chrom: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -2049,6 +3093,7 @@ def _match_compact_partitions(
 
     sorted_chroms = sorted(by_chrom.keys(), key=_natural_chrom_key)
     blocks: list[_ChromMatchBlock] = []
+    null_shifted_groups = 0
 
     for chrom in sorted_chroms:
         part_keys = sorted(by_chrom[chrom], key=lambda k: _strand_sort_key(k[1]))
@@ -2068,8 +3113,30 @@ def _match_compact_partitions(
                     steps_arr,
                     num_required,
                     method_id,
+                    order_independent,
+                    max_span_val,
                 )
             )
+            if estimate_fdr:
+                for r in range(1, num_reps):
+                    s_idx = int(rep_offsets[r])
+                    e_idx = int(rep_offsets[r + 1])
+                    if e_idx > s_idx:
+                        all_mids[s_idx:e_idx] += r * fdr_shift_bp
+                null_out = match_fn(
+                    rep_offsets,
+                    all_mids,
+                    all_vals,
+                    all_dists,
+                    all_strands,
+                    steps_arr,
+                    num_required,
+                    method_id,
+                    order_independent,
+                    max_span_val,
+                )
+                null_shifted_groups += int(null_out[3].size)
+                del null_out
 
         if len(part_outputs) == 1:
             (
@@ -2146,7 +3213,7 @@ def _match_compact_partitions(
             )
         )
 
-    return blocks
+    return blocks, null_shifted_groups
 
 
 def _write_key_compact(
@@ -2162,6 +3229,8 @@ def _write_key_compact(
     global_median_distance: float,
     total_groups: int,
     total_orphans: int,
+    empirical_fdr: float | None = None,
+    null_shifted_groups: int | None = None,
 ) -> None:
     with output_path.open("w", encoding="utf-8") as fh:
         fh.write(
@@ -2177,6 +3246,9 @@ def _write_key_compact(
         fh.write(f"# global_median_distance\t{global_median_distance:.4f}\n")
         fh.write(f"# total_groups\t{total_groups}\n")
         fh.write(f"# total_orphans\t{total_orphans}\n")
+        if null_shifted_groups is not None and empirical_fdr is not None:
+            fh.write(f"# null_shifted_groups\t{null_shifted_groups}\n")
+            fh.write(f"# empirical_spatial_fdr\t{empirical_fdr:.6f}\n")
 
 
 def _write_summary_block_to_fh(
@@ -2192,15 +3264,20 @@ def _write_summary_block_to_fh(
     scales: NDArray[np.float64],
     *,
     is_gff: bool,
+    strict_gff3: bool = False,
+    missing_as_zero: bool = False,
 ) -> None:
     n = int(grp_center.size)
     if n == 0:
         return
     strand_decode = _STRAND_DECODE
+    end_off = 0 if strict_gff3 else 1
     chunk_size = 4096
     for start_i in range(0, n, chunk_size):
         end_i = min(n, start_i + chunk_size)
-        norm_vals = _compute_group_norm_values(grp_val[start_i:end_i], scales).tolist()
+        norm_vals = _compute_group_norm_values(
+            grp_val[start_i:end_i], scales, missing_as_zero=missing_as_zero
+        ).tolist()
         centers = grp_center[start_i:end_i].tolist()
         nreps_l = grp_nreps[start_i:end_i].tolist()
         vsums = grp_vsum[start_i:end_i].tolist()
@@ -2210,7 +3287,7 @@ def _write_summary_block_to_fh(
 
         if is_gff:
             lines = [
-                f"{chrom}\trepmatch\t.\t{c}\t{c + 1}\t{nv:.4f}\t{strand_decode[st]}\t.\t"
+                f"{chrom}\trepmatch\t.\t{c}\t{c + end_off}\t{nv:.4f}\t{strand_decode[st]}\t.\t"
                 f"cw_distance={md};replicates={nr};value_sum={vs:.4f};peakpeak_distance={pp}\n"
                 for c, nv, st, md, nr, vs, pp in zip(
                     centers, norm_vals, strands, med_dists, nreps_l, vsums, pp_dists
@@ -2231,12 +3308,18 @@ def _write_summary_compact(
     scales: NDArray[np.float64],
     output_path: Path,
     fmt: str,
+    *,
+    strict_gff3: bool = False,
+    missing_as_zero: bool = False,
 ) -> None:
     fmt_lower = fmt.lower()
     is_gff = fmt_lower in {"gff", "gff3"}
 
     with output_path.open("w", encoding="utf-8") as fh:
-        if not is_gff:
+        if is_gff:
+            if strict_gff3:
+                fh.write("##gff-version 3\n")
+        else:
             fh.write(
                 "chrom\tmidpoint\tstart\tend\tnormalized_value\tvalue_sum\t"
                 "median_distance\tnum_replicates\tpeakpeak_distance\tstrand\n"
@@ -2254,6 +3337,8 @@ def _write_summary_compact(
                 blk.grp_strand,
                 scales,
                 is_gff=is_gff,
+                strict_gff3=strict_gff3,
+                missing_as_zero=missing_as_zero,
             )
 
 
@@ -2294,6 +3379,8 @@ def _write_detail_block_to_fh(
     grp_pp_dist: NDArray[np.int64],
     rep_ids: list[int],
     scales: NDArray[np.float64],
+    *,
+    missing_as_zero: bool = False,
 ) -> None:
     n = int(grp_center.size)
     if n == 0:
@@ -2306,7 +3393,9 @@ def _write_detail_block_to_fh(
 
     for start_i in range(0, n, chunk_size):
         end_i = min(n, start_i + chunk_size)
-        norm_vals = _compute_group_norm_values(grp_val[start_i:end_i], scales).tolist()
+        norm_vals = _compute_group_norm_values(
+            grp_val[start_i:end_i], scales, missing_as_zero=missing_as_zero
+        ).tolist()
         centers = grp_center[start_i:end_i].tolist()
         nreps_l = grp_nreps[start_i:end_i].tolist()
         vsums = grp_vsum[start_i:end_i].tolist()
@@ -2345,6 +3434,8 @@ def _write_detail_compact(
     rep_ids: list[int],
     scales: NDArray[np.float64],
     output_path: Path,
+    *,
+    missing_as_zero: bool = False,
 ) -> None:
     with output_path.open("w", encoding="utf-8") as fh:
         fh.write(_detail_header_line(rep_ids))
@@ -2362,6 +3453,7 @@ def _write_detail_compact(
                 blk.grp_pp_dist,
                 rep_ids,
                 scales,
+                missing_as_zero=missing_as_zero,
             )
 
 
@@ -2513,7 +3605,8 @@ def _spool_replicates_by_chrom(
                                 continue
                         strand_tok = cols[6].strip()
                         strand_str = strand_tok if strand_tok in {"+", "-", "."} else "."
-                        midpoint = (start + end) // 2
+                        idx_val = _parse_index_attr(cols[8])
+                        midpoint = idx_val if idx_val is not None else (start + end) // 2
                         distance = _parse_cw_distance(cols[8])
                     elif ncols >= 6:
                         try:
@@ -2660,6 +3753,10 @@ def _match_single_chrom_spooled(
     num_required: int,
     method_id: int,
     unlink_input: bool,
+    order_independent: bool = False,
+    max_span: int | None = None,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.float64],
@@ -2675,6 +3772,7 @@ def _match_single_chrom_spooled(
     NDArray[np.int32],
     NDArray[np.int8],
     NDArray[np.int32],
+    int,
 ]:
     """Load, match, and sort a single chromosome from its binary spool file."""
     records = np.fromfile(in_path, dtype=_SPOOL_RECORD_DTYPE)
@@ -2682,6 +3780,8 @@ def _match_single_chrom_spooled(
         in_path.unlink(missing_ok=True)
 
     match_fn = _match_partition_numba if _HAS_NUMBA else _match_partition_python
+    max_span_val = -1 if max_span is None else int(max_span)
+    null_groups_count = 0
 
     if not strand_aware:
         rep_offsets, all_mids, all_vals, all_dists, all_strands = _pack_spooled_partition_arrays(
@@ -2698,8 +3798,30 @@ def _match_single_chrom_spooled(
                 steps_arr,
                 num_required,
                 method_id,
+                order_independent,
+                max_span_val,
             )
         ]
+        if estimate_fdr:
+            for r in range(1, num_reps):
+                s_idx = int(rep_offsets[r])
+                e_idx = int(rep_offsets[r + 1])
+                if e_idx > s_idx:
+                    all_mids[s_idx:e_idx] += r * fdr_shift_bp
+            null_out = match_fn(
+                rep_offsets,
+                all_mids,
+                all_vals,
+                all_dists,
+                all_strands,
+                steps_arr,
+                num_required,
+                method_id,
+                order_independent,
+                max_span_val,
+            )
+            null_groups_count += int(null_out[3].size)
+            del null_out
         del rep_offsets, all_mids, all_vals, all_dists, all_strands
     else:
         # Match exact _strand_sort_key order: "+" (1), "-" (2), "." (0).
@@ -2724,8 +3846,30 @@ def _match_single_chrom_spooled(
                     steps_arr,
                     num_required,
                     method_id,
+                    order_independent,
+                    max_span_val,
                 )
             )
+            if estimate_fdr:
+                for r in range(1, num_reps):
+                    s_idx = int(rep_offsets[r])
+                    e_idx = int(rep_offsets[r + 1])
+                    if e_idx > s_idx:
+                        all_mids[s_idx:e_idx] += r * fdr_shift_bp
+                null_out = match_fn(
+                    rep_offsets,
+                    all_mids,
+                    all_vals,
+                    all_dists,
+                    all_strands,
+                    steps_arr,
+                    num_required,
+                    method_id,
+                    order_independent,
+                    max_span_val,
+                )
+                null_groups_count += int(null_out[3].size)
+                del null_out
             del rep_offsets, all_mids, all_vals, all_dists, all_strands
 
     if len(part_outputs) == 1:
@@ -2797,6 +3941,7 @@ def _match_single_chrom_spooled(
         orp_dist,
         orp_strand,
         orp_rep,
+        null_groups_count,
     )
 
 
@@ -2818,6 +3963,13 @@ def _process_repmatch_spooled(
     strand_aware: bool,
     generate_plots: bool,
     temp_dir: str | Path | None = None,
+    strict_gff3: bool = False,
+    normalization: str = "legacy",
+    order_independent: bool = False,
+    max_span: int | None = None,
+    missing_as_zero: bool = False,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
 ) -> list[RepMatchResult]:
     """Two-pass out-of-core chromosome disk-spooled matching with exact genome-wide medians."""
     num_reps = len(files)
@@ -2864,13 +4016,15 @@ def _process_repmatch_spooled(
             method_spool.mkdir(parents=True, exist_ok=True)
 
             rep_val_paths = [method_spool / f"rep_vals_{ri}.bin" for ri in range(num_reps)]
-            med_dist_path = method_spool / "med_dists.bin"
             pp_dist_path = method_spool / "pp_dists.bin"
+            complete_pos_path = method_spool / "complete_pos.bin"
 
             matched_counts = [0] * num_reps
             orphan_counts = [0] * num_reps
             total_groups = 0
             total_orphans = 0
+            n_complete_pos = 0
+            null_shifted_total = 0
             max_rep_bin = max(num_reps, 1)
             hist_counts: dict[int, int] = defaultdict(int)
             chrom_grp_files: list[tuple[str, Path]] = []
@@ -2879,16 +4033,16 @@ def _process_repmatch_spooled(
             # genome-wide median value collection, and uncompressed NPZ group spooling.
             orphan_fh: TextIO | None = None
             rep_val_fhs: list[BinaryIO] = []
-            med_dist_fh: BinaryIO | None = None
             pp_dist_fh: BinaryIO | None = None
+            complete_pos_fh: BinaryIO | None = None
             try:
                 orphan_fh = (run_dir / "orphan.txt").open("w", encoding="utf-8")
                 orphan_fh.write("chrom\tmidpoint\tdistance\tvalue\tstrand\treplicate_id\n")
                 for p in rep_val_paths:
                     rep_val_fhs.append(p.open("wb"))
-                med_dist_fh = med_dist_path.open("wb")
-                if generate_plots:
-                    pp_dist_fh = pp_dist_path.open("wb")
+                pp_dist_fh = pp_dist_path.open("wb")
+                if normalization in {"deseq", "shared"}:
+                    complete_pos_fh = complete_pos_path.open("wb")
 
                 for c_pos, chrom in enumerate(sorted_chroms):
                     in_path = chrom_in_paths[chrom]
@@ -2912,6 +4066,7 @@ def _process_repmatch_spooled(
                         orp_dist,
                         orp_strand,
                         orp_rep,
+                        chrom_null_groups,
                     ) = _match_single_chrom_spooled(
                         in_path,
                         num_reps=num_reps,
@@ -2920,7 +4075,12 @@ def _process_repmatch_spooled(
                         num_required=num_required,
                         method_id=method_id,
                         unlink_input=is_last_method,
+                        order_independent=order_independent,
+                        max_span=max_span,
+                        estimate_fdr=estimate_fdr,
+                        fdr_shift_bp=fdr_shift_bp,
                     )
+                    null_shifted_total += chrom_null_groups
 
                     n_orp = int(orp_mid.size)
                     if n_orp > 0:
@@ -2950,9 +4110,16 @@ def _process_repmatch_spooled(
                                 matched_counts[ri] += nv
                                 valid.astype(np.float64, copy=False).tofile(rep_val_fhs[ri])
 
-                        grp_med_dist.astype(np.int32, copy=False).tofile(med_dist_fh)
-                        if pp_dist_fh is not None:
-                            grp_pp_dist.astype(np.int64, copy=False).tofile(pp_dist_fh)
+                        if complete_pos_fh is not None:
+                            cmask = _complete_positive_mask(grp_val)
+                            nc = int(np.count_nonzero(cmask))
+                            if nc > 0:
+                                n_complete_pos += nc
+                                grp_val[cmask].astype(np.float64, copy=False).tofile(
+                                    complete_pos_fh
+                                )
+
+                        grp_pp_dist.astype(np.int64, copy=False).tofile(pp_dist_fh)
 
                         bmax = int(grp_nreps.max())
                         if bmax > max_rep_bin:
@@ -2994,40 +4161,115 @@ def _process_repmatch_spooled(
                     orphan_fh.close()
                 for fh in rep_val_fhs:
                     fh.close()
-                if med_dist_fh is not None:
-                    med_dist_fh.close()
                 if pp_dist_fh is not None:
                     pp_dist_fh.close()
+                if complete_pos_fh is not None:
+                    complete_pos_fh.close()
 
-            # Step C: exact genome-wide per-replicate medians (loaded one replicate at a time).
-            replicate_medians: dict[int, float] = {}
+            # Step C: exact genome-wide per-replicate medians & normalization scales.
+            legacy_rep_medians: dict[int, float] = {}
             for ri, r_id in enumerate(rep_ids):
                 r_path = rep_val_paths[ri]
                 if matched_counts[ri] == 0:
-                    replicate_medians[r_id] = 0.0
+                    legacy_rep_medians[r_id] = 0.0
                 else:
                     buf = np.fromfile(r_path, dtype=np.float64)
-                    replicate_medians[r_id] = _median_float_inplace(buf)
+                    legacy_rep_medians[r_id] = _median_float_inplace(buf)
                     del buf
                 r_path.unlink(missing_ok=True)
 
-            positive_medians = [med for med in replicate_medians.values() if med > 0.0]
-            global_median = _median_float(positive_medians)
-            scales = _compute_compact_scales(
-                rep_ids,
-                replicate_medians,
-                matched_counts,
-                global_median,
-                total_groups,
-            )
+            legacy_pos_medians = [med for med in legacy_rep_medians.values() if med > 0.0]
+            legacy_global_median = _median_float(legacy_pos_medians)
+
+            replicate_medians: dict[int, float] = legacy_rep_medians
+            global_median: float = legacy_global_median
+            scales_opt: NDArray[np.float64] | None = None
+
+            try:
+                if normalization == "legacy" or total_groups == 0:
+                    scales_opt = _compute_compact_scales(
+                        rep_ids,
+                        legacy_rep_medians,
+                        matched_counts,
+                        legacy_global_median,
+                        total_groups,
+                    )
+                elif normalization == "deseq":
+                    if n_complete_pos >= 20 or (n_complete_pos > 0 and num_reps == 2):
+                        complete_mat = np.fromfile(complete_pos_path, dtype=np.float64).reshape(
+                            -1, num_reps
+                        )
+                        replicate_medians, global_median, scales_opt = _deseq_primary_from_matrix(
+                            complete_mat, rep_ids
+                        )
+                        del complete_mat
+                    elif num_reps >= 3:
+                        pair_weights, pair_deltas = _compute_pairwise_edges_from_npz_files(
+                            chrom_grp_files, num_reps, method_spool, total_groups
+                        )
+                        scales_opt = _deseq_pairwise_from_edges(
+                            num_reps, pair_weights, pair_deltas
+                        )
+                elif normalization == "shared":
+                    if n_complete_pos > 0:
+                        complete_mat = np.fromfile(complete_pos_path, dtype=np.float64).reshape(
+                            -1, num_reps
+                        )
+                        rep_meds_arr = np.median(complete_mat, axis=0)
+                        del complete_mat
+                        replicate_medians = {
+                            r_id: float(rep_meds_arr[ri]) for ri, r_id in enumerate(rep_ids)
+                        }
+                        pos_meds = [med for med in replicate_medians.values() if med > 0.0]
+                        global_median = _median_float(pos_meds)
+                        scales_opt = _compute_compact_scales(
+                            rep_ids,
+                            replicate_medians,
+                            matched_counts,
+                            global_median,
+                            total_groups,
+                        )
+                    else:
+                        pair_weights, pair_deltas = _compute_pairwise_edges_from_npz_files(
+                            chrom_grp_files, num_reps, method_spool, total_groups
+                        )
+                        scales_opt = _deseq_pairwise_from_edges(
+                            num_reps, pair_weights, pair_deltas
+                        )
+            finally:
+                complete_pos_path.unlink(missing_ok=True)
+
+            if scales_opt is None:
+                replicate_medians = legacy_rep_medians
+                global_median = legacy_global_median
+                scales = _compute_compact_scales(
+                    rep_ids,
+                    legacy_rep_medians,
+                    matched_counts,
+                    legacy_global_median,
+                    total_groups,
+                )
+            else:
+                scales = scales_opt
 
             if total_groups > 0:
-                med_dists_arr = np.fromfile(med_dist_path, dtype=np.int32)
-                global_median_distance = _median_int32_as_float_inplace(med_dists_arr)
-                del med_dists_arr
+                pp_dists_arr = np.fromfile(pp_dist_path, dtype=np.int64)
+                global_median_distance = _median_int64_as_float_inplace(pp_dists_arr)
+                del pp_dists_arr
             else:
                 global_median_distance = 0.0
-            med_dist_path.unlink(missing_ok=True)
+            if not generate_plots:
+                pp_dist_path.unlink(missing_ok=True)
+
+            null_shifted_groups: int | None = None
+            empirical_fdr: float | None = None
+            if estimate_fdr:
+                null_shifted_groups = int(null_shifted_total)
+                empirical_fdr = (
+                    0.0
+                    if total_groups == 0
+                    else min(1.0, null_shifted_groups / max(1, total_groups))
+                )
 
             replicate_count_hist: dict[int, int] = {
                 k: 0 for k in range(1, max(2, max_rep_bin + 1))
@@ -3045,6 +4287,8 @@ def _process_repmatch_spooled(
                 global_median=global_median,
                 global_median_distance=global_median_distance,
                 replicate_count_hist=replicate_count_hist,
+                empirical_fdr=empirical_fdr,
+                null_shifted_groups=null_shifted_groups,
             )
             results.append(result)
 
@@ -3060,6 +4304,8 @@ def _process_repmatch_spooled(
                 global_median_distance=global_median_distance,
                 total_groups=total_groups,
                 total_orphans=total_orphans,
+                empirical_fdr=empirical_fdr,
+                null_shifted_groups=null_shifted_groups,
             )
 
             # Step D (Pass 2): stream summary.<gff|txt> and detail.txt one chromosome
@@ -3070,7 +4316,10 @@ def _process_repmatch_spooled(
                 summary_path.open("w", encoding="utf-8") as summary_fh,
                 detail_path.open("w", encoding="utf-8") as detail_fh,
             ):
-                if not is_gff:
+                if is_gff:
+                    if strict_gff3:
+                        summary_fh.write("##gff-version 3\n")
+                else:
                     summary_fh.write(
                         "chrom\tmidpoint\tstart\tend\tnormalized_value\tvalue_sum\t"
                         "median_distance\tnum_replicates\tpeakpeak_distance\tstrand\n"
@@ -3101,6 +4350,8 @@ def _process_repmatch_spooled(
                         grp_strand,
                         scales,
                         is_gff=is_gff,
+                        strict_gff3=strict_gff3,
+                        missing_as_zero=missing_as_zero,
                     )
                     _write_detail_block_to_fh(
                         detail_fh,
@@ -3115,6 +4366,7 @@ def _process_repmatch_spooled(
                         grp_pp_dist,
                         rep_ids,
                         scales,
+                        missing_as_zero=missing_as_zero,
                     )
                     del (
                         grp_mid,
@@ -3130,18 +4382,20 @@ def _process_repmatch_spooled(
                     chrom_grp_path.unlink(missing_ok=True)
 
             if generate_plots:
-                if total_groups > 0 and pp_dist_path.exists():
-                    pp_all = np.fromfile(pp_dist_path, dtype=np.int64)
-                else:
-                    pp_all = np.empty(0, dtype=np.int64)
-                _generate_repmatch_plots(
-                    result,
-                    run_dir,
-                    plot_format=plot_format,
-                    peakpeak_distances=pp_all,
-                )
-                del pp_all
-                pp_dist_path.unlink(missing_ok=True)
+                try:
+                    if total_groups > 0 and pp_dist_path.exists():
+                        pp_all = np.fromfile(pp_dist_path, dtype=np.int64)
+                    else:
+                        pp_all = np.empty(0, dtype=np.int64)
+                    _generate_repmatch_plots(
+                        result,
+                        run_dir,
+                        plot_format=plot_format,
+                        peakpeak_distances=pp_all,
+                    )
+                    del pp_all
+                finally:
+                    pp_dist_path.unlink(missing_ok=True)
 
     return results
 
@@ -3166,6 +4420,13 @@ def _process_repmatch_compact(
     spool_threshold: int = 10_000_000,
     temp_dir: str | Path | None = None,
     estimated_peaks: int | None = None,
+    strict_gff3: bool = False,
+    normalization: str = "legacy",
+    order_independent: bool = False,
+    max_span: int | None = None,
+    missing_as_zero: bool = False,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
 ) -> list[RepMatchResult]:
     """Execute end-to-end compact columnar + Numba matching and streaming output."""
     if spool_threshold < 0:
@@ -3199,6 +4460,13 @@ def _process_repmatch_compact(
             strand_aware=strand_aware,
             generate_plots=generate_plots,
             temp_dir=temp_dir,
+            strict_gff3=strict_gff3,
+            normalization=normalization,
+            order_independent=order_independent,
+            max_span=max_span,
+            missing_as_zero=missing_as_zero,
+            estimate_fdr=estimate_fdr,
+            fdr_shift_bp=fdr_shift_bp,
         )
 
     num_reps = len(files)
@@ -3215,7 +4483,7 @@ def _process_repmatch_compact(
     n_methods = len(methods)
 
     for m_idx, m in enumerate(methods):
-        blocks = _match_compact_partitions(
+        blocks, null_shifted_total = _match_compact_partitions(
             partitions,
             num_reps=num_reps,
             method=m,
@@ -3223,6 +4491,10 @@ def _process_repmatch_compact(
             distance_step=distance_step,
             num_required=num_required,
             release_partitions=(m_idx == n_methods - 1),
+            order_independent=order_independent,
+            max_span=max_span,
+            estimate_fdr=estimate_fdr,
+            fdr_shift_bp=fdr_shift_bp,
         )
 
         # Compute exact per-replicate matched/orphan counts and medians via NumPy.
@@ -3241,11 +4513,11 @@ def _process_repmatch_compact(
                 for ri in range(num_reps):
                     orphan_counts[ri] += int(oc[ri + 1])
 
-        replicate_medians: dict[int, float] = {}
+        legacy_rep_medians: dict[int, float] = {}
         for ri, r_id in enumerate(rep_ids):
             cnt = matched_counts[ri]
             if cnt == 0:
-                replicate_medians[r_id] = 0.0
+                legacy_rep_medians[r_id] = 0.0
                 continue
             buf = np.empty(cnt, dtype=np.float64)
             pos = 0
@@ -3258,32 +4530,107 @@ def _process_repmatch_compact(
                 if nv > 0:
                     buf[pos : pos + nv] = valid
                     pos += nv
-            replicate_medians[r_id] = _median_float_inplace(buf)
+            legacy_rep_medians[r_id] = _median_float_inplace(buf)
             del buf
 
-        positive_medians = [med for med in replicate_medians.values() if med > 0.0]
-        global_median = _median_float(positive_medians)
+        legacy_pos_medians = [med for med in legacy_rep_medians.values() if med > 0.0]
+        legacy_global_median = _median_float(legacy_pos_medians)
 
-        scales = _compute_compact_scales(
-            rep_ids,
-            replicate_medians,
-            matched_counts,
-            global_median,
-            total_groups,
-        )
+        replicate_medians: dict[int, float] = legacy_rep_medians
+        global_median: float = legacy_global_median
+        scales_opt: NDArray[np.float64] | None = None
+
+        if normalization == "legacy" or total_groups == 0:
+            scales_opt = _compute_compact_scales(
+                rep_ids,
+                legacy_rep_medians,
+                matched_counts,
+                legacy_global_median,
+                total_groups,
+            )
+        else:
+            complete_chunks: list[NDArray[np.float64]] = []
+            for blk in blocks:
+                if blk.grp_val.shape[0] == 0:
+                    continue
+                cmask = _complete_positive_mask(blk.grp_val)
+                if np.any(cmask):
+                    complete_chunks.append(blk.grp_val[cmask])
+            if complete_chunks:
+                complete_mat = (
+                    complete_chunks[0]
+                    if len(complete_chunks) == 1
+                    else np.concatenate(complete_chunks, axis=0)
+                )
+            else:
+                complete_mat = np.empty((0, num_reps), dtype=np.float64)
+            n_complete = int(complete_mat.shape[0])
+
+            if normalization == "deseq":
+                if n_complete >= 20 or (n_complete > 0 and num_reps == 2):
+                    replicate_medians, global_median, scales_opt = _deseq_primary_from_matrix(
+                        complete_mat, rep_ids
+                    )
+                elif num_reps >= 3:
+                    pair_weights, pair_deltas = _compute_pairwise_edges_from_blocks(
+                        blocks, num_reps
+                    )
+                    scales_opt = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
+            elif normalization == "shared":
+                if n_complete > 0:
+                    rep_meds_arr = np.median(complete_mat, axis=0)
+                    replicate_medians = {
+                        r_id: float(rep_meds_arr[ri]) for ri, r_id in enumerate(rep_ids)
+                    }
+                    pos_meds = [med for med in replicate_medians.values() if med > 0.0]
+                    global_median = _median_float(pos_meds)
+                    scales_opt = _compute_compact_scales(
+                        rep_ids,
+                        replicate_medians,
+                        matched_counts,
+                        global_median,
+                        total_groups,
+                    )
+                else:
+                    pair_weights, pair_deltas = _compute_pairwise_edges_from_blocks(
+                        blocks, num_reps
+                    )
+                    scales_opt = _deseq_pairwise_from_edges(num_reps, pair_weights, pair_deltas)
+            del complete_mat, complete_chunks
+
+        if scales_opt is None:
+            replicate_medians = legacy_rep_medians
+            global_median = legacy_global_median
+            scales = _compute_compact_scales(
+                rep_ids,
+                legacy_rep_medians,
+                matched_counts,
+                legacy_global_median,
+                total_groups,
+            )
+        else:
+            scales = scales_opt
 
         if total_groups > 0:
-            dist_buf = np.empty(total_groups, dtype=np.float64)
+            dist_buf = np.empty(total_groups, dtype=np.int64)
             pos = 0
             for blk in blocks:
-                gn = int(blk.grp_med_dist.size)
+                gn = int(blk.grp_pp_dist.size)
                 if gn > 0:
-                    dist_buf[pos : pos + gn] = blk.grp_med_dist
+                    dist_buf[pos : pos + gn] = blk.grp_pp_dist
                     pos += gn
-            global_median_distance = _median_float_inplace(dist_buf)
+            global_median_distance = _median_int64_as_float_inplace(dist_buf)
             del dist_buf
         else:
             global_median_distance = 0.0
+
+        null_shifted_groups: int | None = None
+        empirical_fdr: float | None = None
+        if estimate_fdr:
+            null_shifted_groups = int(null_shifted_total)
+            empirical_fdr = (
+                0.0 if total_groups == 0 else min(1.0, null_shifted_groups / max(1, total_groups))
+            )
 
         max_rep_bin = max(num_reps, 1)
         for blk in blocks:
@@ -3310,6 +4657,8 @@ def _process_repmatch_compact(
             global_median=global_median,
             global_median_distance=global_median_distance,
             replicate_count_hist=replicate_count_hist,
+            empirical_fdr=empirical_fdr,
+            null_shifted_groups=null_shifted_groups,
         )
         results.append(result)
 
@@ -3333,9 +4682,24 @@ def _process_repmatch_compact(
             global_median_distance=global_median_distance,
             total_groups=total_groups,
             total_orphans=total_orphans,
+            empirical_fdr=empirical_fdr,
+            null_shifted_groups=null_shifted_groups,
         )
-        _write_summary_compact(blocks, scales, run_dir / f"summary.{summary_ext}", fmt=fmt_lower)
-        _write_detail_compact(blocks, rep_ids, scales, run_dir / "detail.txt")
+        _write_summary_compact(
+            blocks,
+            scales,
+            run_dir / f"summary.{summary_ext}",
+            fmt=fmt_lower,
+            strict_gff3=strict_gff3,
+            missing_as_zero=missing_as_zero,
+        )
+        _write_detail_compact(
+            blocks,
+            rep_ids,
+            scales,
+            run_dir / "detail.txt",
+            missing_as_zero=missing_as_zero,
+        )
         _write_orphan_compact(blocks, run_dir / "orphan.txt")
 
         if generate_plots:
@@ -3373,6 +4737,13 @@ def process_repmatch_files(
     low_memory: bool = False,
     spool_threshold: int = 10_000_000,
     temp_dir: str | Path | None = None,
+    strict_gff3: bool = False,
+    normalization: str = "legacy",
+    order_independent: bool = False,
+    max_span: int | None = None,
+    missing_as_zero: bool = False,
+    estimate_fdr: bool = False,
+    fdr_shift_bp: int = 500,
 ) -> list[RepMatchResult]:
     """Run multi-replicate matching on replicate peak files or directories.
 
@@ -3399,6 +4770,10 @@ def process_repmatch_files(
         raise ValueError(
             f"Unsupported method {method!r}; expected 'closest', 'largest', or 'all'"
         )
+    if normalization not in _VALID_NORMALIZATIONS:
+        raise ValueError(
+            f"Unsupported normalization {normalization!r}; expected one of {sorted(_VALID_NORMALIZATIONS)}"
+        )
     if distance < 0:
         raise ValueError(f"distance must be >= 0, got {distance}")
     if distance_step < 0:
@@ -3409,6 +4784,10 @@ def process_repmatch_files(
         raise ValueError(f"low_limit ({low_limit}) must be <= up_limit ({up_limit})")
     if spool_threshold < 0:
         raise ValueError(f"spool_threshold must be >= 0, got {spool_threshold}")
+    if max_span is not None and max_span < 0:
+        raise ValueError(f"max_span must be >= 0 or None, got {max_span}")
+    if fdr_shift_bp < 0:
+        raise ValueError(f"fdr_shift_bp must be >= 0, got {fdr_shift_bp}")
 
     files = discover_replicate_files(input_paths)
     replicate_files: dict[int, str] = {
@@ -3460,6 +4839,13 @@ def process_repmatch_files(
             spool_threshold=spool_threshold,
             temp_dir=temp_dir,
             estimated_peaks=est.estimated_peaks,
+            strict_gff3=strict_gff3,
+            normalization=normalization,
+            order_independent=order_independent,
+            max_span=max_span,
+            missing_as_zero=missing_as_zero,
+            estimate_fdr=estimate_fdr,
+            fdr_shift_bp=fdr_shift_bp,
         )
 
     replicates: dict[int, list[ReplicatePeak]] = {}
@@ -3469,7 +4855,7 @@ def process_repmatch_files(
     results: list[RepMatchResult] = []
 
     for m in methods:
-        result = match_replicates(
+        result, scale_map = _match_replicates_core(
             replicates,
             method=m,
             distance=distance,
@@ -3479,6 +4865,12 @@ def process_repmatch_files(
             up_limit=up_limit,
             strand_aware=strand_aware,
             replicate_files=replicate_files,
+            normalization=normalization,
+            order_independent=order_independent,
+            max_span=max_span,
+            missing_as_zero=missing_as_zero,
+            estimate_fdr=estimate_fdr,
+            fdr_shift_bp=fdr_shift_bp,
         )
         results.append(result)
 
@@ -3490,8 +4882,13 @@ def process_repmatch_files(
             run_dir = base_parent
 
         run_dir.mkdir(parents=True, exist_ok=True)
-        _write_key_file(result, run_dir / "key.txt")
-        _write_summary_file(result, run_dir / f"summary.{summary_ext}", fmt=fmt_lower)
+        _write_key_file(result, run_dir / "key.txt", scale_factors=scale_map)
+        _write_summary_file(
+            result,
+            run_dir / f"summary.{summary_ext}",
+            fmt=fmt_lower,
+            strict_gff3=strict_gff3,
+        )
         _write_detail_file(result, run_dir / "detail.txt")
         _write_orphan_file(result, run_dir / "orphan.txt")
         if generate_plots:

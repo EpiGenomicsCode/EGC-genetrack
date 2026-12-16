@@ -729,6 +729,11 @@ def _assert_result_metadata_parity(
         assert low.replicate_count_hist == std.replicate_count_hist
         assert low.global_median == pytest.approx(std.global_median)
         assert low.global_median_distance == pytest.approx(std.global_median_distance)
+        assert low.null_shifted_groups == std.null_shifted_groups
+        if std.empirical_fdr is None:
+            assert low.empirical_fdr is None
+        else:
+            assert low.empirical_fdr == pytest.approx(std.empirical_fdr)
         assert set(low.replicate_medians.keys()) == set(std.replicate_medians.keys())
         for k, v in std.replicate_medians.items():
             assert low.replicate_medians[k] == pytest.approx(v)
@@ -1271,7 +1276,7 @@ def test_repmatch_low_memory_6rep_x_100k_speed_and_correctness(
     assert res.replicate_count_hist[1] == 0
     assert res.replicate_count_hist[6] == n_peaks
     assert sum(v for k, v in res.replicate_count_hist.items() if k >= 2) == n_peaks
-    assert res.global_median_distance == pytest.approx(35.0)
+    assert res.global_median_distance == pytest.approx(7.0)
     assert elapsed < 30.0
 
     # Pre-flight INFO resource report should have been logged (>= 500k peaks)
@@ -1639,6 +1644,786 @@ def test_spooled_many_contigs_lru_handles_plots_and_python_fallback(
     _assert_result_metadata_parity(std_res, py_res)
     _assert_repmatch_dirs_byte_identical(out_std, out_spool_nb, fmt="gff")
     _assert_repmatch_dirs_byte_identical(out_std, out_spool_py, fmt="gff")
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression tests for Bug Fixes 1, 2, 4, 5 and statistical/algorithmic
+#     upgrades (DESeq2/shared normalization, order-independence, max_span,
+#     missing_as_zero, empirical spatial FDR, and 3-mode parity)
+# ---------------------------------------------------------------------------
+
+
+def _parse_key_scales(key_path: Path) -> dict[int, float]:
+    scales: dict[int, float] = {}
+    for line in key_path.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#") or line.startswith("replicate_id"):
+            continue
+        cols = line.split("\t")
+        scales[int(cols[0])] = float(cols[5])
+    return scales
+
+
+def test_global_median_distance_uses_peakpeak_distance_not_cw_distance(tmp_path: Path) -> None:
+    """Verify global_median_distance reports median inter-replicate peakpeak_distance
+    (not C-W distance) consistently across standard, compact, and spooled modes."""
+    r1 = tmp_path / "r1.gff"
+    r2 = tmp_path / "r2.gff"
+    # cw_distance is huge (80), while inter-replicate peakpeak_distances are 2, 6, 12 -> median 6.0
+    _write_cwpair_gff(
+        r1,
+        [
+            ("chr1", 100, 50.0, 80),
+            ("chr1", 500, 60.0, 80),
+            ("chr1", 900, 70.0, 80),
+        ],
+    )
+    _write_cwpair_gff(
+        r2,
+        [
+            ("chr1", 102, 55.0, 80),
+            ("chr1", 506, 65.0, 80),
+            ("chr1", 912, 75.0, 80),
+        ],
+    )
+
+    out_std = tmp_path / "std"
+    out_low = tmp_path / "low"
+    out_spool_noplot = tmp_path / "spool_noplot"
+    out_spool_plot = tmp_path / "spool_plot"
+    spool_tmp = tmp_path / "spool_tmp"
+
+    res_std = process_repmatch_files(
+        [r1, r2], output_dir=out_std, distance=25, generate_plots=False, low_memory=False
+    )
+    res_low = process_repmatch_files(
+        [r1, r2],
+        output_dir=out_low,
+        distance=25,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    res_sp_np = process_repmatch_files(
+        [r1, r2],
+        output_dir=out_spool_noplot,
+        distance=25,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+    )
+    assert list(spool_tmp.iterdir()) == []
+    res_sp_p = process_repmatch_files(
+        [r1, r2],
+        output_dir=out_spool_plot,
+        distance=25,
+        generate_plots=True,
+        plot_format="png",
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+    )
+    assert list(spool_tmp.iterdir()) == []
+
+    for res_list in (res_std, res_low, res_sp_np, res_sp_p):
+        assert res_list[0].global_median_distance == pytest.approx(6.0)
+        assert res_list[0].global_median_distance != pytest.approx(80.0)
+
+    _assert_result_metadata_parity(res_std, res_low)
+    _assert_result_metadata_parity(res_std, res_sp_np)
+    _assert_result_metadata_parity(res_std, res_sp_p)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_spool_noplot, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_spool_plot, fmt="gff")
+
+
+def test_index_attr_zero_length_bed_and_strict_gff3_for_repmatch_and_convert(
+    tmp_path: Path,
+) -> None:
+    """Verify GFF col-9 index= summit parsing, 0-length BED handling, and strict_gff3=True
+    for both repmatch and convert_genetrack_to_repmatch_gff across all 3 execution modes."""
+    # Asymmetric GeneTrack GFF: [90, 120] has (start+end)//2 == 105, but explicit index=98!
+    gt_gff1 = tmp_path / "gt1.gff"
+    gt_gff2 = tmp_path / "gt2.gff"
+    gt_gff1.write_text(
+        "chr1\tgenetrack\t.\t90\t120\t100.0\t+\t.\tstddev=2.5;index=98;height=12.0\n"
+        "chr1\tgenetrack\t.\t500\t520\t80.0\t-\t.\tstddev=1.5\n",
+        encoding="utf-8",
+    )
+    gt_gff2.write_text(
+        "chr1\tgenetrack\t.\t92\t122\t100.0\t+\t.\tindex=100;stddev=2.0\n"
+        "chr1\tgenetrack\t.\t502\t522\t80.0\t-\t.\tstddev=1.5\n",
+        encoding="utf-8",
+    )
+
+    p1 = parse_replicate_file(gt_gff1, replicate_id=1)
+    assert [p.midpoint for p in p1] == [98, 510]
+    p2 = parse_replicate_file(gt_gff2, replicate_id=2)
+    assert [p.midpoint for p in p2] == [100, 512]
+
+    # 0-length BED: start0=100, end0=100 -> midpoint = start0 + 1 == 101
+    bed1 = tmp_path / "z1.bed"
+    bed2 = tmp_path / "z2.bed"
+    bed1.write_text("chr1\t100\t100\tcw_distance=10\t50.0\t+\n", encoding="utf-8")
+    bed2.write_text("chr1\t100\t100\tcw_distance=10\t50.0\t+\n", encoding="utf-8")
+    bp1 = parse_replicate_file(bed1, replicate_id=1)
+    assert len(bp1) == 1 and bp1[0].midpoint == 101
+
+    bed_std = process_repmatch_files(
+        [bed1, bed2], output_dir=tmp_path / "bed_std", distance=5, generate_plots=False
+    )
+    bed_low = process_repmatch_files(
+        [bed1, bed2],
+        output_dir=tmp_path / "bed_low",
+        distance=5,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    bed_sp = process_repmatch_files(
+        [bed1, bed2],
+        output_dir=tmp_path / "bed_sp",
+        distance=5,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+    )
+    assert bed_std[0].groups[0].midpoint == 101
+    _assert_repmatch_dirs_byte_identical(tmp_path / "bed_std", tmp_path / "bed_low", fmt="gff")
+    _assert_repmatch_dirs_byte_identical(tmp_path / "bed_std", tmp_path / "bed_sp", fmt="gff")
+
+    # Test repmatch strict_gff3=True across all 3 modes (also verifying index= in compact/spooled)
+    out_std = tmp_path / "strict_std"
+    out_low = tmp_path / "strict_low"
+    out_sp = tmp_path / "strict_sp"
+    res_std = process_repmatch_files(
+        [gt_gff1, gt_gff2],
+        output_dir=out_std,
+        distance=10,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=False,
+    )
+    res_low = process_repmatch_files(
+        [gt_gff1, gt_gff2],
+        output_dir=out_low,
+        distance=10,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    res_sp = process_repmatch_files(
+        [gt_gff1, gt_gff2],
+        output_dir=out_sp,
+        distance=10,
+        strict_gff3=True,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+    )
+    # First matched group uses index=98 and index=100 -> midpoint 99 (NOT (105+107)//2=106!)
+    assert [g.midpoint for g in res_std[0].groups] == [99, 511]
+    summary_lines = (out_std / "summary.gff").read_text(encoding="utf-8").splitlines()
+    assert summary_lines[0] == "##gff-version 3"
+    cols0 = summary_lines[1].split("\t")
+    assert cols0[3] == "99" and cols0[4] == "99"
+    cols1 = summary_lines[2].split("\t")
+    assert cols1[3] == "511" and cols1[4] == "511"
+
+    _assert_result_metadata_parity(res_std, res_low)
+    _assert_result_metadata_parity(res_std, res_sp)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
+
+    # Test convert_genetrack_to_repmatch_gff with index= + recenter/shift + strict_gff3=True
+    conv_recenter = tmp_path / "conv_recenter.gff"
+    n_rec = convert_genetrack_to_repmatch_gff(
+        gt_gff1, conv_recenter, fragment_size=40, recenter_to_midpoint=True, strict_gff3=True
+    )
+    assert n_rec == 2
+    rec_lines = conv_recenter.read_text(encoding="utf-8").splitlines()
+    assert rec_lines[0] == "##gff-version 3"
+    # Row 1: index=98 -> 98..98; Row 2: no index -> (500+520)//2=510 -> 510..510
+    assert rec_lines[1].split("\t")[3:5] == ["98", "98"]
+    assert rec_lines[2].split("\t")[3:5] == ["510", "510"]
+
+    conv_shift = tmp_path / "conv_shift.gff"
+    n_sh = convert_genetrack_to_repmatch_gff(
+        gt_gff1, conv_shift, fragment_size=40, shift_strands=True, strict_gff3=True
+    )
+    assert n_sh == 2
+    sh_lines = conv_shift.read_text(encoding="utf-8").splitlines()
+    assert sh_lines[0] == "##gff-version 3"
+    # Row 1 (+): index=98 + 20 = 118 -> 118..118; Row 2 (-): 510 - 20 = 490 -> 490..490
+    assert sh_lines[1].split("\t")[3:5] == ["118", "118"]
+    assert sh_lines[2].split("\t")[3:5] == ["490", "490"]
+
+
+def test_mnar_shallow_replicate_normalization_legacy_vs_deseq_vs_shared(tmp_path: Path) -> None:
+    """MNAR 3-replicate (-r 2) shallow-replicate test:
+    Rep 1 & Rep 3 detect 100 sites (80 weak ~20, 20 strong = 90 -> median 20).
+    Rep 2 is 0.5x depth and only detects the 20 strongest sites (count 45 vs 90).
+    Legacy median scales Rep 2 DOWN (< 0.6), whereas 'deseq' and 'shared' recover
+    the exact 2.0x scale factor for Rep 2 across all 3 execution modes.
+    """
+    f1 = tmp_path / "rep1.gff"
+    f2 = tmp_path / "rep2.gff"
+    f3 = tmp_path / "rep3.gff"
+
+    rows1: list[tuple[str, int, float, int]] = []
+    rows2: list[tuple[str, int, float, int]] = []
+    rows3: list[tuple[str, int, float, int]] = []
+
+    # 80 weak sites present only in Rep 1 & Rep 3 (raw count ~20)
+    for i in range(80):
+        pos = 1_000 + i * 200
+        val = 18.0 + (i % 5)  # median = 20.0
+        rows1.append(("chr1", pos, val, 30))
+        rows3.append(("chr1", pos + 1, val, 30))
+
+    # 20 strong sites detected in all 3 reps (90 in Rep 1 & 3, 45 in 0.5x Rep 2)
+    for i in range(20):
+        pos = 50_000 + i * 200
+        rows1.append(("chr1", pos, 90.0, 30))
+        rows2.append(("chr1", pos + 1, 45.0, 30))
+        rows3.append(("chr1", pos + 2, 90.0, 30))
+
+    _write_cwpair_gff(f1, rows1)
+    _write_cwpair_gff(f2, rows2)
+    _write_cwpair_gff(f3, rows3)
+
+    # 1. Legacy scales Rep 2 DOWN (< 0.6) due to MNAR ascertainment bias!
+    out_leg = tmp_path / "out_legacy"
+    process_repmatch_files(
+        [f1, f2, f3],
+        output_dir=out_leg,
+        distance=10,
+        num_required=2,
+        normalization="legacy",
+        generate_plots=False,
+    )
+    leg_scales = _parse_key_scales(out_leg / "key.txt")
+    assert leg_scales[2] < 0.6
+
+    # 2. 'deseq' and 'shared' both recover exact 2.0x scale for Rep 2 (and 1.0x for Reps 1 & 3)
+    for norm_mode in ("deseq", "shared"):
+        out_std = tmp_path / f"out_{norm_mode}_std"
+        out_low = tmp_path / f"out_{norm_mode}_low"
+        out_sp = tmp_path / f"out_{norm_mode}_sp"
+
+        res_std = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_std,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=False,
+        )
+        res_low = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_low,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=True,
+            spool_threshold=10_000_000,
+        )
+        res_sp = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_sp,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=True,
+            spool_threshold=0,
+        )
+        scales = _parse_key_scales(out_std / "key.txt")
+        assert scales[1] == pytest.approx(1.0, rel=1e-5)
+        assert scales[2] == pytest.approx(2.0, rel=1e-5)
+        assert scales[3] == pytest.approx(1.0, rel=1e-5)
+
+        _assert_result_metadata_parity(res_std, res_low)
+        _assert_result_metadata_parity(res_std, res_sp)
+        _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+        _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
+
+
+def test_deseq_and_shared_pairwise_laplacian_fallback_and_disconnected_fallback(
+    tmp_path: Path,
+) -> None:
+    """When |G_R| < 20 (here |G_3| == 0) with R == 3, both 'deseq' and 'shared'
+    solve the weighted pairwise log-ratio Laplacian accurately across all 3 modes;
+    if the pairwise graph is disconnected, they safely fall back to legacy."""
+    f1 = tmp_path / "p1.gff"
+    f2 = tmp_path / "p2.gff"
+    f3 = tmp_path / "p3.gff"
+
+    # Rep 1 depth = 1x, Rep 2 depth = 0.5x, Rep 3 depth = 2x.
+    # Only pairwise overlaps (1,2) and (2,3) -> 0 complete 3-way groups, connected graph 1-2-3!
+    rows1 = [("chr1", 1_000 + i * 200, 100.0 + i, 20) for i in range(10)]
+    rows2 = [("chr1", 1_000 + i * 200 + 2, 0.5 * (100.0 + i), 20) for i in range(10)] + [
+        ("chr1", 5_000 + i * 200, 0.5 * (80.0 + i), 20) for i in range(10)
+    ]
+    rows3 = [("chr1", 5_000 + i * 200 + 2, 2.0 * (80.0 + i), 20) for i in range(10)]
+
+    _write_cwpair_gff(f1, rows1)
+    _write_cwpair_gff(f2, rows2)
+    _write_cwpair_gff(f3, rows3)
+
+    for norm_mode in ("deseq", "shared"):
+        out_std = tmp_path / f"pw_{norm_mode}_std"
+        out_low = tmp_path / f"pw_{norm_mode}_low"
+        out_sp = tmp_path / f"pw_{norm_mode}_sp"
+
+        res_std = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_std,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=False,
+        )
+        res_low = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_low,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=True,
+            spool_threshold=10_000_000,
+        )
+        res_sp = process_repmatch_files(
+            [f1, f2, f3],
+            output_dir=out_sp,
+            distance=10,
+            num_required=2,
+            normalization=norm_mode,
+            generate_plots=False,
+            low_memory=True,
+            spool_threshold=0,
+        )
+        scales = _parse_key_scales(out_std / "key.txt")
+        assert scales[1] == pytest.approx(1.0, rel=1e-4)
+        assert scales[2] == pytest.approx(2.0, rel=1e-4)
+        assert scales[3] == pytest.approx(0.5, rel=1e-4)
+
+        _assert_result_metadata_parity(res_std, res_low)
+        _assert_result_metadata_parity(res_std, res_sp)
+        _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+        _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
+
+    # Disconnected pairwise graph: Rep 3 has zero matched peaks -> safe legacy fallback
+    reps_disc = {
+        1: [ReplicatePeak("chr1", 100, 100.0, 20, 1)],
+        2: [ReplicatePeak("chr1", 102, 50.0, 20, 2)],
+        3: [ReplicatePeak("chr1", 9_000, 400.0, 20, 3)],
+    }
+    res_disc = match_replicates(reps_disc, distance=10, num_required=2, normalization="deseq")
+    res_leg = match_replicates(reps_disc, distance=10, num_required=2, normalization="legacy")
+    assert res_disc.global_median == pytest.approx(res_leg.global_median)
+    assert res_disc.groups[0].normalized_value == pytest.approx(res_leg.groups[0].normalized_value)
+
+
+def test_order_independent_invariance_across_all_6_permutations() -> None:
+    """Verify order_independent=True yields 100% identical matched groups and orphan
+    multisets across all 6 permutations of 3 replicates (for both closest and largest)."""
+    import itertools
+
+    raw_reps = [
+        # Rep A
+        [
+            ("chr1", 100, 120.0, 30),
+            ("chr1", 130, 60.0, 31),
+            ("chr1", 500, 95.0, 25),
+            ("chr1", 900, 40.0, 28),
+        ],
+        # Rep B
+        [
+            ("chr1", 112, 85.0, 29),
+            ("chr1", 142, 150.0, 33),
+            ("chr1", 510, 110.0, 26),
+            ("chr1", 1200, 55.0, 22),
+        ],
+        # Rep C
+        [
+            ("chr1", 118, 75.0, 32),
+            ("chr1", 136, 90.0, 34),
+            ("chr1", 505, 80.0, 27),
+            ("chr1", 908, 45.0, 24),
+        ],
+    ]
+
+    for method in ("closest", "largest"):
+        baseline_groups: list[tuple[str, int, tuple[tuple[int, float, int], ...]]] | None = None
+        baseline_orphans: list[tuple[str, int, float, int]] | None = None
+
+        for perm in itertools.permutations([0, 1, 2]):
+            rep_dict = {
+                rep_id: [
+                    ReplicatePeak(chrom, mid, val, dist, rep_id)
+                    for chrom, mid, val, dist in raw_reps[src_idx]
+                ]
+                for rep_id, src_idx in enumerate(perm, start=1)
+            }
+            res = match_replicates(
+                rep_dict,
+                method=method,
+                distance=20,
+                distance_step=10,
+                num_required=2,
+                order_independent=True,
+                max_span=25,
+            )
+            sig_groups = [
+                (
+                    g.chrom,
+                    g.midpoint,
+                    tuple(sorted((p.midpoint, p.value, p.distance) for p in g.peaks.values())),
+                )
+                for g in res.groups
+            ]
+            sig_orphans = sorted((o.chrom, o.midpoint, o.value, o.distance) for o in res.orphans)
+
+            if baseline_groups is None:
+                baseline_groups = sig_groups
+                baseline_orphans = sig_orphans
+            else:
+                assert sig_groups == baseline_groups
+                assert sig_orphans == baseline_orphans
+
+
+def test_max_span_stops_single_linkage_chaining() -> None:
+    """Verify max_span prevents (R-1)*d single-linkage chaining for both sequential
+    and order-independent matching."""
+    # Chain: 1000 (rep1), 1020 (rep2), 1040 (rep3) with distance=20.
+    # Unbounded single-linkage chains all 3 with span 40; max_span=25 must cap span <= 25.
+    reps = {
+        1: [ReplicatePeak("chr1", 1000, 100.0, 30, 1)],
+        2: [ReplicatePeak("chr1", 1020, 90.0, 30, 2)],
+        3: [ReplicatePeak("chr1", 1040, 80.0, 30, 3)],
+    }
+
+    unbounded = match_replicates(reps, distance=20, num_required=2, max_span=None)
+    assert len(unbounded.groups) == 1
+    assert unbounded.groups[0].num_replicates == 3
+    assert unbounded.groups[0].peakpeak_distance == 40
+
+    for order_indep in (False, True):
+        bounded = match_replicates(
+            reps,
+            distance=20,
+            num_required=2,
+            max_span=25,
+            order_independent=order_indep,
+        )
+        assert len(bounded.groups) == 1
+        assert bounded.groups[0].num_replicates == 2
+        assert bounded.groups[0].peakpeak_distance <= 25
+        assert len(bounded.orphans) == 1
+
+
+def test_missing_as_zero_penalizes_sporadic_2_of_5_peaks(tmp_path: Path) -> None:
+    """Verify missing_as_zero=True penalizes sporadic 2-of-5 peaks vs reproducible
+    5-of-5 peaks identically across standard, compact, and spooled modes."""
+    files = [tmp_path / f"mrep{r}.gff" for r in range(1, 6)]
+    for r in range(1, 6):
+        rows: list[tuple[str, int, float, int]] = [
+            # Reproducible 5-of-5 site at 1000 (all raw values = 100.0)
+            ("chr1", 1000, 100.0, 30),
+        ]
+        # Sporadic 2-of-5 site at 2000 (present only in reps 1 and 2, raw values = 100.0)
+        if r in (1, 2):
+            rows.append(("chr1", 2000, 100.0, 30))
+        # Moderate 3-of-5 site at 3000 (present in reps 1, 2, 3 with values 80, 100, 120)
+        if r in (1, 2, 3):
+            rows.append(("chr1", 3000, {1: 80.0, 2: 100.0, 3: 120.0}[r], 30))
+        _write_cwpair_gff(files[r - 1], rows)
+
+    res_default = process_repmatch_files(
+        files,
+        output_dir=tmp_path / "mz_false",
+        distance=10,
+        num_required=2,
+        missing_as_zero=False,
+        generate_plots=False,
+    )
+    by_mid_default = {g.midpoint: g.normalized_value for g in res_default[0].groups}
+    assert by_mid_default[1000] == pytest.approx(100.0)
+    assert by_mid_default[2000] == pytest.approx(100.0)
+    assert by_mid_default[3000] == pytest.approx(100.0)
+
+    out_std = tmp_path / "mz_true_std"
+    out_low = tmp_path / "mz_true_low"
+    out_sp = tmp_path / "mz_true_sp"
+    res_std = process_repmatch_files(
+        files,
+        output_dir=out_std,
+        distance=10,
+        num_required=2,
+        missing_as_zero=True,
+        generate_plots=False,
+        low_memory=False,
+    )
+    res_low = process_repmatch_files(
+        files,
+        output_dir=out_low,
+        distance=10,
+        num_required=2,
+        missing_as_zero=True,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    res_sp = process_repmatch_files(
+        files,
+        output_dir=out_sp,
+        distance=10,
+        num_required=2,
+        missing_as_zero=True,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+    )
+
+    by_mid_mz = {g.midpoint: g.normalized_value for g in res_std[0].groups}
+    # 5-of-5: median([100,100,100,100,100]) = 100.0
+    assert by_mid_mz[1000] == pytest.approx(100.0)
+    # 2-of-5: median([0,0,0,100,100]) = 0.0
+    assert by_mid_mz[2000] == pytest.approx(0.0)
+    # 3-of-5: median([0,0,80,100,120]) = 80.0
+    assert by_mid_mz[3000] == pytest.approx(80.0)
+
+    _assert_result_metadata_parity(res_std, res_low)
+    _assert_result_metadata_parity(res_std, res_sp)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
+
+
+def test_empirical_spatial_fdr_tight_clusters_vs_uniform_random(tmp_path: Path) -> None:
+    """Verify estimate_fdr=True gives near-0 FDR on tight reproducible clusters
+    and high FDR (> 0.5) on dense uniform random coordinates, and writes key.txt fields."""
+    # 1. Tight reproducible clusters separated by 5,000 bp -> shifted null produces 0 groups
+    tight_reps = {
+        1: [ReplicatePeak("chr1", 10_000 + i * 5_000, 100.0, 30, 1) for i in range(40)],
+        2: [ReplicatePeak("chr1", 10_002 + i * 5_000, 110.0, 30, 2) for i in range(40)],
+        3: [ReplicatePeak("chr1", 9_998 + i * 5_000, 95.0, 30, 3) for i in range(40)],
+    }
+    res_tight = match_replicates(
+        tight_reps, distance=25, num_required=2, estimate_fdr=True, fdr_shift_bp=500
+    )
+    assert res_tight.null_shifted_groups == 0
+    assert res_tight.empirical_fdr == pytest.approx(0.0)
+
+    # Default estimate_fdr=False leaves FDR fields None
+    res_off = match_replicates(tight_reps, distance=25, num_required=2, estimate_fdr=False)
+    assert res_off.null_shifted_groups is None
+    assert res_off.empirical_fdr is None
+
+    # 2. Uniform random coordinates across a 50 kb window -> high chance overlap under shift
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    rand_files = [tmp_path / f"rand_rep{r}.gff" for r in range(1, 4)]
+    for r in range(1, 4):
+        coords = sorted(int(x) for x in rng.integers(1_000, 51_000, size=250))
+        _write_cwpair_gff(
+            rand_files[r - 1],
+            [("chr1", c, 50.0 + (idx % 11), 30) for idx, c in enumerate(coords)],
+        )
+
+    out_std = tmp_path / "fdr_std"
+    out_low = tmp_path / "fdr_low"
+    out_sp = tmp_path / "fdr_sp"
+    res_std = process_repmatch_files(
+        rand_files,
+        output_dir=out_std,
+        distance=50,
+        num_required=2,
+        estimate_fdr=True,
+        fdr_shift_bp=500,
+        generate_plots=False,
+        low_memory=False,
+    )
+    res_low = process_repmatch_files(
+        rand_files,
+        output_dir=out_low,
+        distance=50,
+        num_required=2,
+        estimate_fdr=True,
+        fdr_shift_bp=500,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    res_sp = process_repmatch_files(
+        rand_files,
+        output_dir=out_sp,
+        distance=50,
+        num_required=2,
+        estimate_fdr=True,
+        fdr_shift_bp=500,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+    )
+
+    assert res_std[0].empirical_fdr is not None
+    assert res_std[0].null_shifted_groups is not None
+    assert res_std[0].empirical_fdr > 0.5
+    key_text = (out_std / "key.txt").read_text(encoding="utf-8")
+    assert f"# null_shifted_groups\t{res_std[0].null_shifted_groups}\n" in key_text
+    assert f"# empirical_spatial_fdr\t{res_std[0].empirical_fdr:.6f}\n" in key_text
+
+    _assert_result_metadata_parity(res_std, res_low)
+    _assert_result_metadata_parity(res_std, res_sp)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_sp, fmt="gff")
+
+
+@pytest.mark.parametrize("normalization", ["legacy", "deseq", "shared"])
+def test_full_three_mode_and_python_fallback_parity_all_new_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, normalization: str
+) -> None:
+    """Prove 100% byte-for-byte parity across standard, compact Numba, spooled Numba,
+    compact Python fallback, and spooled Python fallback with ALL new options enabled."""
+    import genetrack.repmatch as repmatch_mod
+
+    files = [tmp_path / f"allopts_rep{r}.gff" for r in range(1, 4)]
+    scales_true = (1.0, 0.5, 2.5)
+    offsets = (0, 6, 13)
+    for r_idx in range(3):
+        lines: list[str] = []
+        sc = scales_true[r_idx]
+        off = offsets[r_idx]
+        # 25 complete 3-way loci across chr1 and chr2, plus partial 2-way loci and orphans
+        for i in range(25):
+            chrom = "chr1" if i < 15 else "chr2"
+            strand = "+" if i % 2 == 0 else "-"
+            center = 1_000 + i * 300 + off
+            val = (40.0 + (i % 7) * 10.0) * sc
+            # Asymmetric start..end with explicit index=center
+            lines.append(
+                f"{chrom}\tgenetrack\t.\t{center - 15}\t{center + 5}\t{val:.2f}\t"
+                f"{strand}\t.\tcw_distance=32;index={center}\n"
+            )
+        # Single-linkage chain tested against max_span=25
+        chain_pos = (50_000, 50_018, 50_036)[r_idx]
+        lines.append(
+            f"chr1\tgenetrack\t.\t{chain_pos - 5}\t{chain_pos + 5}\t{100.0 * sc:.2f}\t+\t.\tindex={chain_pos}\n"
+        )
+        # Partial 2-of-3 site
+        if r_idx in (0, 2):
+            ppos = 60_000 + r_idx * 4
+            lines.append(
+                f"chr2\tgenetrack\t.\t{ppos}\t{ppos + 1}\t{70.0 * sc:.2f}\t-\t.\tcw_distance=20\n"
+            )
+        # Orphan
+        opos = 80_000 + r_idx * 1_000
+        lines.append(
+            f"chr2\tgenetrack\t.\t{opos}\t{opos + 1}\t{30.0 * sc:.2f}\t+\t.\tcw_distance=20\n"
+        )
+        files[r_idx].write_text("".join(lines), encoding="utf-8")
+
+    common_kwargs = dict(
+        method="all",
+        distance=20,
+        distance_step=10,
+        num_required=2,
+        strand_aware=True,
+        strict_gff3=True,
+        normalization=normalization,
+        order_independent=True,
+        max_span=25,
+        missing_as_zero=True,
+        estimate_fdr=True,
+        fdr_shift_bp=500,
+        generate_plots=False,
+    )
+
+    out_std = tmp_path / f"p_{normalization}_std"
+    out_low_nb = tmp_path / f"p_{normalization}_low_nb"
+    out_sp_nb = tmp_path / f"p_{normalization}_sp_nb"
+    out_low_py = tmp_path / f"p_{normalization}_low_py"
+    out_sp_py = tmp_path / f"p_{normalization}_sp_py"
+    spool_tmp = tmp_path / f"p_{normalization}_tmp"
+
+    res_std = process_repmatch_files(files, output_dir=out_std, low_memory=False, **common_kwargs)
+    res_low_nb = process_repmatch_files(
+        files,
+        output_dir=out_low_nb,
+        low_memory=True,
+        spool_threshold=10_000_000,
+        **common_kwargs,
+    )
+    res_sp_nb = process_repmatch_files(
+        files,
+        output_dir=out_sp_nb,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+        **common_kwargs,
+    )
+    assert list(spool_tmp.iterdir()) == []
+
+    monkeypatch.setattr(repmatch_mod, "_HAS_NUMBA", False)
+    res_low_py = process_repmatch_files(
+        files,
+        output_dir=out_low_py,
+        low_memory=True,
+        spool_threshold=10_000_000,
+        **common_kwargs,
+    )
+    res_sp_py = process_repmatch_files(
+        files,
+        output_dir=out_sp_py,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+        **common_kwargs,
+    )
+    assert list(spool_tmp.iterdir()) == []
+
+    for res_other, out_other in (
+        (res_low_nb, out_low_nb),
+        (res_sp_nb, out_sp_nb),
+        (res_low_py, out_low_py),
+        (res_sp_py, out_sp_py),
+    ):
+        _assert_result_metadata_parity(res_std, res_other)
+        _assert_repmatch_dirs_byte_identical(
+            out_std, out_other, fmt="gff", methods=("closest", "largest")
+        )
+
+
+def test_new_option_argument_validation(tmp_path: Path) -> None:
+    reps = {
+        1: [ReplicatePeak("chr1", 100, 10.0, 0, 1)],
+        2: [ReplicatePeak("chr1", 100, 10.0, 0, 2)],
+    }
+    with pytest.raises(ValueError, match="Unsupported normalization"):
+        match_replicates(reps, normalization="invalid")
+    with pytest.raises(ValueError, match="max_span"):
+        match_replicates(reps, max_span=-1)
+    with pytest.raises(ValueError, match="fdr_shift_bp"):
+        match_replicates(reps, fdr_shift_bp=-10)
+
+    f1 = tmp_path / "v1.gff"
+    f2 = tmp_path / "v2.gff"
+    _write_cwpair_gff(f1, [("chr1", 100, 10.0, 0)])
+    _write_cwpair_gff(f2, [("chr1", 100, 10.0, 0)])
+    with pytest.raises(ValueError, match="Unsupported normalization"):
+        process_repmatch_files([f1, f2], normalization="invalid", generate_plots=False)
+    with pytest.raises(ValueError, match="max_span"):
+        process_repmatch_files([f1, f2], max_span=-5, generate_plots=False)
+    with pytest.raises(ValueError, match="fdr_shift_bp"):
+        process_repmatch_files([f1, f2], fdr_shift_bp=-1, generate_plots=False)
+
 
 
 

@@ -744,3 +744,239 @@ def test_cli_repmatch_low_memory_temp_dir_clean(
     assert (pipe_dir / "repmatch" / "summary.gff").exists()
     assert "Stage 3 [repmatch closest]: 3 matched groups, 3 orphans" in pipe_proc.stderr
     assert list(pipe_spool.iterdir()) == []
+
+
+def test_cli_new_opt_in_flags_all_entry_points_and_pipeline(
+    toy_se_bam: Path,
+    toy_pe_bam: Path,
+    toy_genetrack_gff: Path,
+    toy_replicate_bams: list[Path],
+    tmp_path: Path,
+) -> None:
+    """Exercise all new backward-compatible opt-in CLI flags across genetrack, bam2idx, cwpair, repmatch, gff2repmatch, and pipeline."""
+    # 1. genetrack CLI: --stats, --max-qvalue, --normalize-kernel, --strand-symmetric-ties, --control
+    gt_stats_out = tmp_path / "se_stats.gff"
+    subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "-s", "5",
+            "-e", "20",
+            "-F", "1",
+            "--stats",
+            "--max-qvalue", "0.5",
+            "--normalize-kernel",
+            "--strand-symmetric-ties",
+            "--control", str(toy_se_bam),
+            "-o", str(gt_stats_out),
+            str(toy_se_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert gt_stats_out.exists()
+    # Also run without --control so peaks pass strict qvalue and check pvalue/qvalue attrs in GFF
+    gt_self_stats = tmp_path / "se_self_stats.gff"
+    subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "-s", "5",
+            "-e", "20",
+            "-F", "1",
+            "--stats",
+            "--normalize-kernel",
+            "--strand-symmetric-ties",
+            "-o", str(gt_self_stats),
+            str(toy_se_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    gt_text = gt_self_stats.read_text(encoding="utf-8")
+    assert "index=" in gt_text
+    assert "pvalue=" in gt_text
+    assert "qvalue=" in gt_text
+
+    # 2. genetrack & bam2idx CLI: --read-mode midpoint vs --midpoint-stranded on paired-end BAM
+    idx_unstranded = tmp_path / "pe_mid_unstranded.scidx"
+    idx_stranded = tmp_path / "pe_mid_stranded.scidx"
+    subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "bam2idx",
+            "--read-mode", "midpoint",
+            str(toy_pe_bam),
+            str(idx_unstranded),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "bam2idx",
+            "--read-mode", "midpoint",
+            "--midpoint-stranded",
+            str(toy_pe_bam),
+            str(idx_stranded),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    u_reads = {cr.chrom: cr for cr in iter_reads_chromosomes(idx_unstranded)}
+    s_reads = {cr.chrom: cr for cr in iter_reads_chromosomes(idx_stranded)}
+    assert sum(int(cr.rev_cnt.sum()) for cr in u_reads.values()) == 0
+    assert sum(int(cr.rev_cnt.sum()) for cr in s_reads.values()) > 0
+    assert sum(int(cr.fwd_cnt.sum() + cr.rev_cnt.sum()) for cr in u_reads.values()) == sum(
+        int(cr.fwd_cnt.sum() + cr.rev_cnt.sum()) for cr in s_reads.values()
+    )
+
+    gt_mid_stranded = tmp_path / "pe_mid_stranded.gff"
+    subprocess.run(
+        [
+            _cli_exe("genetrack"),
+            "--read-mode", "midpoint",
+            "--midpoint-stranded",
+            "-o", str(gt_mid_stranded),
+            str(toy_pe_bam),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert gt_mid_stranded.exists()
+
+    # 3. cwpair CLI: -m optimal, --weighted-mode, --unbiased-midpoint, --strict-gff3
+    cw_opt_dir = tmp_path / "cw_opt"
+    subprocess.run(
+        [
+            _cli_exe("cwpair"),
+            "-m", "optimal",
+            "-u", "50",
+            "-d", "100",
+            "-b", "1",
+            "--weighted-mode",
+            "--unbiased-midpoint",
+            "--strict-gff3",
+            "--no-plots",
+            "--output-dir", str(cw_opt_dir),
+            str(gt_self_stats),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    cw_summary = cw_opt_dir / "S_se_self_stats.gff"
+    assert cw_summary.exists()
+    cw_lines = [ln for ln in cw_summary.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert cw_lines[0] == "##gff-version 3"
+    data_lines = [ln for ln in cw_lines if not ln.startswith("#")]
+    assert len(data_lines) >= 2
+    for ln in data_lines:
+        cols = ln.split("\t")
+        assert int(cols[3]) == int(cols[4]), f"Expected 1-bp strict GFF3 start==end, got {cols[3]}..{cols[4]}"
+
+    # 4. repmatch CLI: --normalization deseq, --order-independent, --max-span, --missing-as-zero, --estimate-fdr, --fdr-shift, --strict-gff3
+    rm_inputs = [
+        str(DATA_DIR / "toy_cwpair_rep1.gff"),
+        str(DATA_DIR / "toy_cwpair_rep2.gff"),
+        str(DATA_DIR / "toy_cwpair_rep3.gff"),
+    ]
+    rm_opt_dir = tmp_path / "rm_opt"
+    rm_proc = subprocess.run(
+        [
+            _cli_exe("repmatch"),
+            "-m", "closest",
+            "-d", "50",
+            "-r", "2",
+            "--normalization", "deseq",
+            "--order-independent",
+            "--max-span", "50",
+            "--missing-as-zero",
+            "--estimate-fdr",
+            "--fdr-shift", "500",
+            "--strict-gff3",
+            "--no-plots",
+            "--output-dir", str(rm_opt_dir),
+            *rm_inputs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rm_summary_lines = [
+        ln for ln in (rm_opt_dir / "summary.gff").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert rm_summary_lines[0] == "##gff-version 3"
+    for ln in rm_summary_lines[1:]:
+        cols = ln.split("\t")
+        assert int(cols[3]) == int(cols[4])
+    key_txt = (rm_opt_dir / "key.txt").read_text(encoding="utf-8")
+    assert "empirical_spatial_fdr" in key_txt
+    assert "null_shifted_groups" in key_txt
+    assert "empirical_fdr=" in rm_proc.stderr
+
+    # 5. gff2repmatch CLI: --recenter --strict-gff3
+    conv_strict = tmp_path / "conv_strict.gff"
+    subprocess.run(
+        [
+            _cli_exe("gff2repmatch"),
+            str(toy_genetrack_gff),
+            "35",
+            str(conv_strict),
+            "--recenter",
+            "--strict-gff3",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    conv_lines = [ln for ln in conv_strict.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert conv_lines[0] == "##gff-version 3"
+    for ln in conv_lines[1:]:
+        cols = ln.split("\t")
+        assert int(cols[3]) == int(cols[4])
+
+    # 6. egc-genetrack pipeline with all new upgraded opt-in flags
+    pipe_opt = tmp_path / "pipe_upgraded"
+    pipe_proc = subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "-o", str(pipe_opt),
+            "-s", "5",
+            "-e", "20",
+            "-F", "1",
+            "--stats",
+            "--normalize-kernel",
+            "--strand-symmetric-ties",
+            "--cwpair-method", "optimal",
+            "--cwpair-weighted-mode",
+            "--cwpair-unbiased-midpoint",
+            "--repmatch-normalization", "deseq",
+            "--repmatch-order-independent",
+            "--repmatch-max-span", "50",
+            "--repmatch-missing-as-zero",
+            "--repmatch-estimate-fdr",
+            "--repmatch-fdr-shift", "500",
+            "--strict-gff3",
+            "--no-plots",
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "empirical_fdr=" in pipe_proc.stderr
+    p_sum = [
+        ln for ln in (pipe_opt / "repmatch" / "summary.gff").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert p_sum[0] == "##gff-version 3"
+    assert len(p_sum) == 4  # header + 3 matched groups
+    for ln in p_sum[1:]:
+        cols = ln.split("\t")
+        assert int(cols[3]) == int(cols[4])
+
