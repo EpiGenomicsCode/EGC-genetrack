@@ -14,16 +14,18 @@ import pytest
 
 from genetrack.caller import (
     _HAS_NUMBA,
+    _NUMBA_ISLAND_MAX_SPAN,
     _call_peaks_strand,
     _call_peaks_strand_arrays,
     _exclude_and_score_candidates_python,
+    _smooth_1d,
     build_gaussian_kernel,
     call_peaks_chromosome,
     call_peaks_file,
     stream_peaks_file,
 )
 from genetrack.io import read_called_peaks, write_scidx
-from genetrack.models import ChromosomeReads
+from genetrack.models import CalledPeak, ChromosomeReads
 
 
 def _samtools() -> str:
@@ -733,5 +735,555 @@ print(f"RESULT {{n_written}} {{max_rss_mb:.2f}}")
     assert max_rss_mb < 750.0, (
         f"Ultra-dense 249 Mb chr1 streaming exceeded 750 MB RSS limit: {max_rss_mb:.1f} MB"
     )
+
+
+# ---------------------------------------------------------------------------
+# Coordinate-Edge & Boundary Torture Suite
+# ---------------------------------------------------------------------------
+
+
+def _assert_peaks_exact_parity(
+    actual: list[CalledPeak], expected: list[CalledPeak]
+) -> None:
+    assert len(actual) == len(expected), (
+        f"Peak count mismatch: actual={len(actual)} vs expected={len(expected)}"
+    )
+    for a, b in zip(actual, expected):
+        assert a.chrom == b.chrom
+        assert a.strand == b.strand
+        assert a.index == b.index
+        assert a.start == b.start
+        assert a.end == b.end
+        assert a.value == b.value
+        assert a.stddev == pytest.approx(b.stddev, rel=1e-12, abs=1e-12)
+        assert a.height == pytest.approx(b.height, rel=1e-12, abs=1e-12)
+
+
+def _analytical_weighted_stddev(coords: list[int], counts: list[int]) -> float:
+    total = float(sum(counts))
+    if total <= 0.0:
+        return 0.0
+    mean = sum(c * w for c, w in zip(coords, counts)) / total
+    var = sum(w * (c - mean) ** 2 for c, w in zip(coords, counts)) / total
+    return math.sqrt(var) if var > 0.0 else 0.0
+
+
+def test_subchunk_boundary_bisects_exclusion_domino_chain() -> None:
+    """Sub-chunk boundary bisecting an active exclusion domino chain preserves 100% parity."""
+    sigma = 2.0
+    exclusion = 20  # excl_half = 10
+    _kernel, hw = build_gaussian_kernel(sigma)
+    assert hw == 10
+
+    # lo = 810 -> proc_lo = lo - half_width = 800.
+    # With conv_chunk_bp = 200, chunk 0 owns [800, 1000) and chunk 1 owns [1000, 1200),
+    # placing proc_end = 1000 right between 995 and 1004!
+    # Low bridging reads (count = 1, spacing <= 40 < gap_threshold = 54) keep everything
+    # in one continuous active island while sitting >= 35 bp away from [995, 1013]
+    # (zero kernel or read-counting overlap) and failing min_reads = 1.0 (value == 1.0).
+    left_bridge = np.array([810, 850, 890, 930, 960], dtype=np.int64)
+    right_bridge = np.array([1048, 1088, 1128, 1168, 1210], dtype=np.int64)
+
+    # Forward domino: 995 (100, highest) -> suppresses 1004 (60, medium) -> rescues 1013 (30, lowest)
+    fwd_pos = np.concatenate(
+        [left_bridge, np.array([995, 1004, 1013], dtype=np.int64), right_bridge]
+    )
+    fwd_cnt = np.concatenate(
+        [
+            np.ones(left_bridge.size, dtype=np.int64),
+            np.array([100, 60, 30], dtype=np.int64),
+            np.ones(right_bridge.size, dtype=np.int64),
+        ]
+    )
+
+    # Reverse domino across proc_end = 1000:
+    # 1004 (100, in chunk 1) suppresses 995 (60, in chunk 0) and rescues 986 (30, in chunk 0)
+    rev_left = np.array([810, 850, 890, 930, 951], dtype=np.int64)
+    rev_right = np.array([1039, 1079, 1119, 1160, 1210], dtype=np.int64)
+    rev_pos = np.concatenate(
+        [rev_left, np.array([986, 995, 1004], dtype=np.int64), rev_right]
+    )
+    rev_cnt = np.concatenate(
+        [
+            np.ones(rev_left.size, dtype=np.int64),
+            np.array([30, 60, 100], dtype=np.int64),
+            np.ones(rev_right.size, dtype=np.int64),
+        ]
+    )
+
+    # Verify proc_end lands strictly between 995 and 1004
+    proc_lo = int(fwd_pos[0]) - hw
+    assert proc_lo == 800
+    assert proc_lo + 200 == 1000
+    assert 995 < 1000 < 1004
+
+    cr = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=fwd_pos,
+        fwd_cnt=fwd_cnt,
+        rev_pos=rev_pos,
+        rev_cnt=rev_cnt,
+    )
+
+    for legacy_excl in (False, True):
+        ref_peaks = call_peaks_chromosome(
+            cr,
+            sigma=sigma,
+            exclusion=exclusion,
+            min_reads=1.0,
+            legacy_exclusion=legacy_excl,
+            chunk_size_bp=10_000_000,
+            _use_numba=True,
+        )
+        fwd_ref_idx = [p.index for p in ref_peaks if p.strand == "+"]
+        rev_ref_idx = [p.index for p in ref_peaks if p.strand == "-"]
+        if not legacy_excl:
+            assert fwd_ref_idx == [995, 1013]
+            assert rev_ref_idx == [986, 1004]
+        else:
+            # In legacy value-first mode, the middle candidate sums all 3 spikes within +/-10 bp
+            # (190 > 160 > 90), exercising cross-boundary suppression in both directions.
+            assert fwd_ref_idx == [1004]
+            assert rev_ref_idx == [995]
+
+        for use_nb in (True, False):
+            # Force tiny sub-chunks right between 995 and 1004 with immediate flush pressure
+            chunked_peaks = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=1.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=200,
+                _use_numba=use_nb,
+                _wide_conv_bp=200,
+                _wide_cand_flush=1,
+            )
+            _assert_peaks_exact_parity(chunked_peaks, ref_peaks)
+
+            # Also verify _wide_conv_bp hook alone (with default chunk_size_bp) forces sub-chunking
+            hook_only = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=1.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=10_000_000,
+                _use_numba=use_nb,
+                _wide_conv_bp=200,
+                _wide_cand_flush=1,
+            )
+            _assert_peaks_exact_parity(hook_only, ref_peaks)
+
+    # Also test a genuine ultra-wide island spanning > 65,536 bp with domino chains at both
+    # proc_end = 1000 (for conv_chunk_bp = 200) and proc_end = 65_536 (for conv_chunk_bp = 65_536)
+    wide_tail = np.arange(1048, 70_010, 40, dtype=np.int64)
+    wide_pos = np.concatenate(
+        [left_bridge, np.array([995, 1004, 1013], dtype=np.int64), wide_tail]
+    )
+    wide_cnt = np.concatenate(
+        [
+            np.ones(left_bridge.size, dtype=np.int64),
+            np.array([100, 60, 30], dtype=np.int64),
+            np.ones(wide_tail.size, dtype=np.int64),
+        ]
+    )
+    assert int(wide_pos[-1] - wide_pos[0] + 1) > _NUMBA_ISLAND_MAX_SPAN
+
+    cr_wide = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=wide_pos,
+        fwd_cnt=wide_cnt,
+        rev_pos=np.empty(0, dtype=np.int64),
+        rev_cnt=np.empty(0, dtype=np.int64),
+    )
+    ref_wide = call_peaks_chromosome(
+        cr_wide, sigma=sigma, exclusion=exclusion, min_reads=1.0, chunk_size_bp=10_000_000
+    )
+    assert [p.index for p in ref_wide] == [995, 1013]
+
+    for use_nb in (True, False):
+        chk_wide = call_peaks_chromosome(
+            cr_wide,
+            sigma=sigma,
+            exclusion=exclusion,
+            min_reads=1.0,
+            chunk_size_bp=200,
+            _use_numba=use_nb,
+            _wide_conv_bp=200,
+            _wide_cand_flush=1,
+        )
+        _assert_peaks_exact_parity(chk_wide, ref_wide)
+
+
+def test_nucleosome_wide_exclusion_larger_than_kernel_parity() -> None:
+    """Nucleosome-wide exclusion (excl_half=73 > half_width=25) maintains 100% parity across tiny sub-chunks."""
+    sigma = 5.0
+    exclusion = 147  # excl_half = 73 > half_width = 25
+    _kernel, hw = build_gaussian_kernel(sigma)
+    assert hw == 25
+    assert exclusion // 2 == 73 > hw
+
+    # 1. Patterned dense nucleosome array: cascades of maxima spaced 45-60 bp (< 73 bp)
+    #    spanning ~4,800 bp so exclusion chains cross numerous 400 bp sub-chunk boundaries.
+    pat_centers = np.arange(1000, 5800, 55, dtype=np.int64)
+    # Modulated non-monotonic heights + tight satellite shoulders to stress domino chains
+    pat_pos_list: list[np.ndarray] = []
+    pat_cnt_list: list[np.ndarray] = []
+    for idx_c, c in enumerate(pat_centers):
+        h_main = 15 + ((idx_c * 17) % 35)
+        pat_pos_list.append(np.array([c - 3, c, c + 3], dtype=np.int64))
+        pat_cnt_list.append(np.array([max(2, h_main // 4), h_main, max(2, h_main // 3)], dtype=np.int64))
+    pat_fwd_pos = np.concatenate(pat_pos_list)
+    pat_fwd_cnt = np.concatenate(pat_cnt_list)
+    pat_rev_pos = pat_fwd_pos + 12
+    pat_rev_cnt = pat_fwd_cnt[::-1].copy()
+
+    cr_patterned = ChromosomeReads(
+        chrom="chrNucPat",
+        fwd_pos=pat_fwd_pos,
+        fwd_cnt=pat_fwd_cnt,
+        rev_pos=pat_rev_pos,
+        rev_cnt=pat_rev_cnt,
+    )
+
+    # 2. Random dense nucleosome array: one continuous active island (~5,000 bp)
+    #    with step sizes 5..25 bp (strictly < gap_threshold = 2*25 + 147 + 73 + 4 = 274).
+    rng = np.random.default_rng(202604)
+    fwd_steps = rng.integers(5, 26, size=350, dtype=np.int64)
+    rand_fwd_pos = 1000 + np.cumsum(fwd_steps)
+    rand_fwd_cnt = rng.integers(1, 45, size=rand_fwd_pos.size, dtype=np.int64)
+    rev_steps = rng.integers(5, 26, size=350, dtype=np.int64)
+    rand_rev_pos = 1000 + np.cumsum(rev_steps)
+    rand_rev_cnt = rng.integers(1, 45, size=rand_rev_pos.size, dtype=np.int64)
+
+    cr_random = ChromosomeReads(
+        chrom="chrNucRand",
+        fwd_pos=rand_fwd_pos,
+        fwd_cnt=rand_fwd_cnt,
+        rev_pos=rand_rev_pos,
+        rev_cnt=rand_rev_cnt,
+    )
+
+    for cr in (cr_patterned, cr_random):
+        for legacy_excl in (False, True):
+            unchunked_nb = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=5.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=10_000_000,
+                _use_numba=True,
+            )
+            unchunked_py = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=5.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=10_000_000,
+                _use_numba=False,
+            )
+            chunked_nb = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=5.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=400,
+                _use_numba=True,
+                _wide_conv_bp=400,
+                _wide_cand_flush=2,
+            )
+            chunked_py = call_peaks_chromosome(
+                cr,
+                sigma=sigma,
+                exclusion=exclusion,
+                min_reads=5.0,
+                legacy_exclusion=legacy_excl,
+                chunk_size_bp=400,
+                _use_numba=False,
+                _wide_conv_bp=400,
+                _wide_cand_flush=2,
+            )
+
+            assert len(unchunked_nb) >= 40
+            _assert_peaks_exact_parity(unchunked_py, unchunked_nb)
+            _assert_peaks_exact_parity(chunked_nb, unchunked_nb)
+            _assert_peaks_exact_parity(chunked_py, unchunked_nb)
+
+
+def test_exact_exclusion_zone_and_active_island_boundary_arithmetic() -> None:
+    """Verify exact inclusive/exclusive boundaries for even/odd exclusion and active-island splits."""
+    # --- Part A & B: Exact exclusion-zone boundary (d == excl_half excluded, d == excl_half + 1 survives) ---
+    for sigma, exclusion, excl_half in [
+        (1.5, 20, 10),   # even exclusion
+        (5.0, 147, 73),  # odd exclusion
+    ]:
+        assert exclusion // 2 == excl_half
+        for legacy_excl in (False, True):
+            for use_nb in (True, False):
+                # Higher on left, lower on right:
+                # d == excl_half -> lower peak at 1000 + excl_half IS excluded
+                cr_excl = ChromosomeReads(
+                    chrom="chr1",
+                    fwd_pos=np.array([1000, 1000 + excl_half], dtype=np.int64),
+                    fwd_cnt=np.array([50, 20], dtype=np.int64),
+                    rev_pos=np.array([1000, 1000 + excl_half], dtype=np.int64),
+                    rev_cnt=np.array([20, 50], dtype=np.int64),
+                )
+                p_excl = call_peaks_chromosome(
+                    cr_excl,
+                    sigma=sigma,
+                    exclusion=exclusion,
+                    min_reads=1.0,
+                    legacy_exclusion=legacy_excl,
+                    _use_numba=use_nb,
+                )
+                assert [p.index for p in p_excl if p.strand == "+"] == [1000]
+                assert [p.index for p in p_excl if p.strand == "-"] == [1000 + excl_half]
+
+                # d == excl_half + 1 -> BOTH survive
+                cr_surv = ChromosomeReads(
+                    chrom="chr1",
+                    fwd_pos=np.array([1000, 1000 + excl_half + 1], dtype=np.int64),
+                    fwd_cnt=np.array([50, 20], dtype=np.int64),
+                    rev_pos=np.array([1000, 1000 + excl_half + 1], dtype=np.int64),
+                    rev_cnt=np.array([20, 50], dtype=np.int64),
+                )
+                p_surv = call_peaks_chromosome(
+                    cr_surv,
+                    sigma=sigma,
+                    exclusion=exclusion,
+                    min_reads=1.0,
+                    legacy_exclusion=legacy_excl,
+                    _use_numba=use_nb,
+                )
+                assert [p.index for p in p_surv if p.strand == "+"] == [
+                    1000,
+                    1000 + excl_half + 1,
+                ]
+                assert [p.index for p in p_surv if p.strand == "-"] == [
+                    1000,
+                    1000 + excl_half + 1,
+                ]
+
+    # --- Part C: Active-island split edge (gap == gap_threshold vs gap == gap_threshold + 1) ---
+    def _unsplit_reference_strand(
+        pos: np.ndarray,
+        cnt: np.ndarray,
+        *,
+        kernel: np.ndarray,
+        half_width: int,
+        exclusion: int,
+        pos_w: int,
+        neg_w: int,
+        min_reads: float,
+        legacy_exclusion: bool,
+    ) -> list[CalledPeak]:
+        pad = half_width + 1
+        lo = int(pos[0])
+        hi = int(pos[-1])
+        buf_len = (hi - lo + 1) + 2 * pad
+        raw = np.zeros(buf_len, dtype=np.float64)
+        raw[pos - lo + pad] = cnt
+        smoothed = _smooth_1d(raw, kernel)
+        mid = smoothed[1:-1]
+        is_max = (mid >= smoothed[:-2]) & (mid >= smoothed[2:]) & (mid > 0.0)
+        rel_idx = np.flatnonzero(is_max)
+        cand_pos = rel_idx.astype(np.int64) + (lo - pad + 1)
+        cand_h = mid[rel_idx].copy()
+        o_idx, o_val, o_sd, o_h = _exclude_and_score_candidates_python(
+            cand_pos,
+            cand_h,
+            pos,
+            cnt,
+            exclusion // 2,
+            neg_w,
+            pos_w,
+            float(min_reads),
+            bool(legacy_exclusion),
+        )
+        return [
+            CalledPeak(
+                chrom="chr1",
+                strand="+",
+                index=int(pc),
+                start=max(1, int(pc) - neg_w),
+                end=int(pc) + pos_w,
+                value=float(v),
+                stddev=float(sd),
+                height=float(h),
+            )
+            for pc, v, sd, h in zip(o_idx, o_val, o_sd, o_h)
+        ]
+
+    for sigma, exclusion, pos_w, neg_w in [
+        (5.0, 20, 10, 10),
+        (5.0, 147, 73, 73),
+        (3.0, 20, 5, 30),
+    ]:
+        kernel, hw = build_gaussian_kernel(sigma)
+        max_w = max(pos_w, neg_w)
+        gap_threshold = 2 * hw + exclusion + max_w + 4
+
+        for gap in (gap_threshold, gap_threshold + 1):
+            # Cluster 1 ends at 1000; cluster 2 starts at 1000 + gap
+            pos = np.array(
+                [992, 996, 1000, 1000 + gap, 1000 + gap + 3, 1000 + gap + 7],
+                dtype=np.int64,
+            )
+            cnt = np.array([8, 25, 12, 14, 30, 6], dtype=np.int64)
+
+            if _HAS_NUMBA:
+                from genetrack.caller import _find_active_islands_numba
+
+                starts, _ends = _find_active_islands_numba(pos, gap_threshold)
+                expected_islands = 1 if gap == gap_threshold else 2
+                assert starts.size == expected_islands
+
+            for legacy_excl in (False, True):
+                ref = _unsplit_reference_strand(
+                    pos,
+                    cnt,
+                    kernel=kernel,
+                    half_width=hw,
+                    exclusion=exclusion,
+                    pos_w=pos_w,
+                    neg_w=neg_w,
+                    min_reads=1.0,
+                    legacy_exclusion=legacy_excl,
+                )
+                assert len(ref) == 2
+
+                for use_nb in (True, False):
+                    got = _call_peaks_strand(
+                        "chr1",
+                        "+",
+                        pos,
+                        cnt,
+                        kernel=kernel,
+                        half_width=hw,
+                        exclusion=exclusion,
+                        pos_w=pos_w,
+                        neg_w=neg_w,
+                        min_reads=1.0,
+                        legacy_exclusion=legacy_excl,
+                        chunk_size_bp=10_000_000,
+                        _use_numba=use_nb,
+                    )
+                    _assert_peaks_exact_parity(got, ref)
+
+
+def test_chromosome_left_edge_clamping_and_exact_stats() -> None:
+    """Chromosome left edge pos=1,2,3 with neg_w=10 and neg_w=73: no index<=0, start==1, exact value & stddev."""
+    # Sub-case A: Symmetric cluster at [1, 2, 3] -> peak at index=2, stddev=sqrt(0.5)
+    cr_sym = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([1, 2, 3], dtype=np.int64),
+        fwd_cnt=np.array([10, 20, 10], dtype=np.int64),
+        rev_pos=np.array([1, 2, 3], dtype=np.int64),
+        rev_cnt=np.array([10, 20, 10], dtype=np.int64),
+    )
+    expected_sym_sd = _analytical_weighted_stddev([1, 2, 3], [10, 20, 10])
+    assert expected_sym_sd == pytest.approx(math.sqrt(0.5), abs=1e-15)
+
+    for exclusion, expected_w in [(20, 10), (147, 73)]:
+        for use_nb in (True, False):
+            peaks = call_peaks_chromosome(
+                cr_sym,
+                sigma=5.0,
+                exclusion=exclusion,
+                min_reads=1.0,
+                _use_numba=use_nb,
+            )
+            assert len(peaks) == 2
+            assert all(p.index >= 1 for p in peaks)
+            for p in peaks:
+                assert p.index == 2
+                assert p.start == 1
+                assert p.end == 2 + expected_w
+                assert p.value == 40.0
+                assert p.stddev == pytest.approx(expected_sym_sd, rel=1e-12, abs=1e-12)
+
+    # Sub-case B: Left-skewed cluster at [1, 2, 3] plus distant reads at 15 and 60
+    # to verify pos_w=10 vs pos_w=73 window boundaries and exact start==1 clamping
+    cr_skew = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=np.array([1, 2, 3, 15, 60], dtype=np.int64),
+        fwd_cnt=np.array([30, 10, 5, 2, 1], dtype=np.int64),
+        rev_pos=np.array([1, 2, 3, 15, 60], dtype=np.int64),
+        rev_cnt=np.array([30, 10, 5, 2, 1], dtype=np.int64),
+    )
+    sd_w10 = _analytical_weighted_stddev([1, 2, 3], [30, 10, 5])
+    sd_w73 = _analytical_weighted_stddev([1, 2, 3, 15, 60], [30, 10, 5, 2, 1])
+
+    for exclusion, expected_w, expected_val, expected_sd in [
+        (20, 10, 45.0, sd_w10),
+        (147, 73, 48.0, sd_w73),
+    ]:
+        for use_nb in (True, False):
+            peaks = call_peaks_chromosome(
+                cr_skew,
+                sigma=2.0,
+                exclusion=exclusion,
+                min_reads=5.0,
+                _use_numba=use_nb,
+            )
+            assert len(peaks) == 2
+            assert all(p.index >= 1 for p in peaks)
+            for p in peaks:
+                assert p.index == 1
+                assert p.start == 1
+                assert p.end == 1 + expected_w
+                assert p.value == expected_val
+                assert p.stddev == pytest.approx(expected_sd, rel=1e-12, abs=1e-12)
+
+    # Sub-case C: Left-edge reads [1, 2, 3] inside a wide sub-chunked island
+    # exercises negative proc_lo / win_lo / buf_lo arithmetic in the wide-island loop
+    tail_pos = np.arange(100, 700, 30, dtype=np.int64)
+    wide_edge_pos = np.concatenate([np.array([1, 2, 3], dtype=np.int64), tail_pos])
+    wide_edge_cnt = np.concatenate(
+        [np.array([30, 10, 5], dtype=np.int64), np.full(tail_pos.size, 3, dtype=np.int64)]
+    )
+    cr_wide_edge = ChromosomeReads(
+        chrom="chr1",
+        fwd_pos=wide_edge_pos,
+        fwd_cnt=wide_edge_cnt,
+        rev_pos=wide_edge_pos,
+        rev_cnt=wide_edge_cnt,
+    )
+    for exclusion, expected_w in [(20, 10), (147, 73)]:
+        ref_edge = call_peaks_chromosome(
+            cr_wide_edge,
+            sigma=5.0,
+            exclusion=exclusion,
+            min_reads=1.0,
+            chunk_size_bp=10_000_000,
+            _use_numba=True,
+        )
+        assert all(p.index >= 1 for p in ref_edge)
+        first_fwd = next(p for p in ref_edge if p.strand == "+")
+        assert first_fwd.index in (1, 2)
+        assert first_fwd.start == 1
+        assert first_fwd.end == first_fwd.index + expected_w
+        assert first_fwd.value == 45.0
+        assert first_fwd.stddev == pytest.approx(sd_w10, rel=1e-12, abs=1e-12)
+
+        for use_nb in (True, False):
+            chk_edge = call_peaks_chromosome(
+                cr_wide_edge,
+                sigma=5.0,
+                exclusion=exclusion,
+                min_reads=1.0,
+                chunk_size_bp=200,
+                _use_numba=use_nb,
+                _wide_conv_bp=200,
+                _wide_cand_flush=1,
+            )
+            assert all(p.index >= 1 for p in chk_edge)
+            _assert_peaks_exact_parity(chk_edge, ref_edge)
+
 
 

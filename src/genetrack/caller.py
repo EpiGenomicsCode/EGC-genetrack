@@ -775,6 +775,8 @@ def _iter_peaks_strand_chunks(
     chunk_size_bp: int,
     bedgraph_cb: Callable[[int, NDArray[np.float64]], None] | None = None,
     _use_numba: bool = True,
+    _wide_conv_bp: int | None = None,
+    _wide_cand_flush: int | None = None,
 ) -> Iterator[
     tuple[
         NDArray[np.int64],
@@ -809,13 +811,24 @@ def _iter_peaks_strand_chunks(
         isl_starts = np.array([0], dtype=np.int64)
         isl_ends = np.array([1], dtype=np.int64)
 
+    wide_conv_bp = (
+        _WIDE_ISLAND_MAX_CONV_BP if _wide_conv_bp is None else int(_wide_conv_bp)
+    )
+    if wide_conv_bp <= 0:
+        raise ValueError(f"_wide_conv_bp must be > 0, got {wide_conv_bp}")
+    cand_flush = (
+        _WIDE_ISLAND_CAND_FLUSH if _wide_cand_flush is None else int(_wide_cand_flush)
+    )
+    if cand_flush <= 0:
+        raise ValueError(f"_wide_cand_flush must be > 0, got {cand_flush}")
+
     score_fn = (
         _exclude_and_score_candidates_numba
         if use_nb
         else _exclude_and_score_candidates_python
     )
-    max_nb_span = min(_NUMBA_ISLAND_MAX_SPAN, chunk_size_bp)
-    conv_chunk_bp = min(chunk_size_bp, _WIDE_ISLAND_MAX_CONV_BP)
+    max_nb_span = min(_NUMBA_ISLAND_MAX_SPAN, chunk_size_bp, wide_conv_bp)
+    conv_chunk_bp = min(chunk_size_bp, wide_conv_bp)
     overlap = half_width + exclusion + max_w + 4
 
     n_isl = int(isl_starts.size)
@@ -958,10 +971,6 @@ def _iter_peaks_strand_chunks(
                 r_left = int(np.searchsorted(isl_pos, win_lo, side="left"))
                 r_right = int(np.searchsorted(isl_pos, win_hi, side="right"))
                 if r_right <= r_left:
-                    if pending_cands >= _WIDE_ISLAND_CAND_FLUSH:
-                        batch = _score_pending()
-                        if batch is not None:
-                            yield batch
                     continue
 
                 buf_lo = win_lo - pad
@@ -987,7 +996,8 @@ def _iter_peaks_strand_chunks(
                     new_h = seg_mid[rel_idx].copy()
                     del smoothed, seg_mid, seg_left, seg_right, is_max, rel_idx
                     if (
-                        pending_cands >= _WIDE_ISLAND_CAND_FLUSH
+                        pending_cands >= cand_flush
+                        and cand_pos_parts
                         and int(new_pos[0]) - int(cand_pos_parts[-1][-1]) > excl_half
                     ):
                         batch = _score_pending()
@@ -1020,6 +1030,8 @@ def _call_peaks_strand_core(
     chunk_size_bp: int,
     bedgraph_cb: Callable[[int, NDArray[np.float64]], None] | None = None,
     _use_numba: bool = True,
+    _wide_conv_bp: int | None = None,
+    _wide_cand_flush: int | None = None,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.float64],
@@ -1045,6 +1057,8 @@ def _call_peaks_strand_core(
         chunk_size_bp=chunk_size_bp,
         bedgraph_cb=bedgraph_cb,
         _use_numba=_use_numba,
+        _wide_conv_bp=_wide_conv_bp,
+        _wide_cand_flush=_wide_cand_flush,
     ):
         out_idx_parts.append(c_idx)
         out_val_parts.append(c_val)
@@ -1086,6 +1100,8 @@ def _call_peaks_strand_arrays(
     chunk_size_bp: int,
     bedgraph_cb: Callable[[int, NDArray[np.float64]], None] | None = None,
     _use_numba: bool = True,
+    _wide_conv_bp: int | None = None,
+    _wide_cand_flush: int | None = None,
 ) -> tuple[
     NDArray[np.int64],
     NDArray[np.int64],
@@ -1108,6 +1124,8 @@ def _call_peaks_strand_arrays(
         chunk_size_bp=chunk_size_bp,
         bedgraph_cb=bedgraph_cb,
         _use_numba=_use_numba,
+        _wide_conv_bp=_wide_conv_bp,
+        _wide_cand_flush=_wide_cand_flush,
     )
     if indices.size == 0:
         empty_i = np.empty(0, dtype=np.int64)
@@ -1133,6 +1151,8 @@ def _call_peaks_strand(
     chunk_size_bp: int,
     bedgraph_cb: Callable[[int, NDArray[np.float64]], None] | None = None,
     _use_numba: bool = True,
+    _wide_conv_bp: int | None = None,
+    _wide_cand_flush: int | None = None,
 ) -> list[CalledPeak]:
     """Call peaks on one strand using active-island decomposition and O(M log M) exclusion."""
     indices, starts, ends, values, stddevs, heights = _call_peaks_strand_arrays(
@@ -1148,6 +1168,8 @@ def _call_peaks_strand(
         chunk_size_bp=chunk_size_bp,
         bedgraph_cb=bedgraph_cb,
         _use_numba=_use_numba,
+        _wide_conv_bp=_wide_conv_bp,
+        _wide_cand_flush=_wide_cand_flush,
     )
     if indices.size == 0:
         return []
@@ -1183,6 +1205,9 @@ def call_peaks_chromosome(
     min_reads: float = 1.0,
     legacy_exclusion: bool = False,
     chunk_size_bp: int = 10_000_000,
+    _use_numba: bool = True,
+    _wide_conv_bp: int | None = None,
+    _wide_cand_flush: int | None = None,
 ) -> list[CalledPeak]:
     """Call strand-specific GeneTrack peaks on a single chromosome."""
     if sigma <= 0.0:
@@ -1217,6 +1242,9 @@ def call_peaks_chromosome(
                 min_reads=min_reads,
                 legacy_exclusion=legacy_exclusion,
                 chunk_size_bp=chunk_size_bp,
+                _use_numba=_use_numba,
+                _wide_conv_bp=_wide_conv_bp,
+                _wide_cand_flush=_wide_cand_flush,
             )
         )
     if chrom_reads.rev_pos.size > 0:
@@ -1234,6 +1262,9 @@ def call_peaks_chromosome(
                 min_reads=min_reads,
                 legacy_exclusion=legacy_exclusion,
                 chunk_size_bp=chunk_size_bp,
+                _use_numba=_use_numba,
+                _wide_conv_bp=_wide_conv_bp,
+                _wide_cand_flush=_wide_cand_flush,
             )
         )
 
