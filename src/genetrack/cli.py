@@ -544,8 +544,17 @@ def _add_repmatch_args(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "Use compact columnar NumPy/Numba matching & streaming writers. "
+            "Use compact columnar NumPy/Numba matching & streaming writers "
+            "(with automatic two-pass chromosome disk spooling at >= 10,000,000 total peaks). "
             "Auto-enables at >= 1,000,000 total input peaks unless --no-low-memory is set."
+        ),
+    )
+    parser.add_argument(
+        "--temp-dir",
+        default=None,
+        help=(
+            "Directory for temporary two-pass chromosome disk spool files on large cohorts "
+            "(>= 10,000,000 total peaks; defaults to $TMPDIR / system temp directory)."
         ),
     )
     parser.add_argument(
@@ -604,6 +613,7 @@ def _run_repmatch_args(args: argparse.Namespace) -> int:
         strand_aware=args.strand_aware,
         generate_plots=not args.no_plots,
         low_memory=effective_low_memory,
+        temp_dir=args.temp_dir,
     )
     for res in results:
         n_groups, n_orphans = _repmatch_counts(res)
@@ -758,22 +768,59 @@ def _build_pipeline_resource_estimates(
         est_groups = rm_total_peaks // num_reps
         if args.low_memory is None:
             rm_low_mem = rm_total_peaks >= 1_000_000
-            rm_mode = (
-                "projected auto -> low-memory (compact NumPy/Numba)"
-                if rm_low_mem
-                else "projected auto -> standard (Python objects)"
-            )
         elif args.low_memory:
             rm_low_mem = True
-            rm_mode = "projected low-memory (compact NumPy/Numba)"
         else:
             rm_low_mem = False
+
+        rm_use_spool = rm_low_mem and rm_total_peaks >= 10_000_000
+        if args.low_memory is None:
+            if rm_use_spool:
+                rm_mode = "projected auto -> low-memory + disk-spooled (genome-wide medians)"
+            elif rm_low_mem:
+                rm_mode = "projected auto -> low-memory (compact NumPy/Numba)"
+            else:
+                rm_mode = "projected auto -> standard (Python objects)"
+        elif args.low_memory:
+            if rm_use_spool:
+                rm_mode = "projected low-memory + disk-spooled (genome-wide medians)"
+            else:
+                rm_mode = "projected low-memory (compact NumPy/Numba)"
+        else:
             rm_mode = "projected standard (Python objects)"
 
-        if rm_low_mem:
+        rm_temp_disk_mb = 0.0
+        rm_tips: list[str] = []
+        if rm_use_spool:
+            largest_chrom_peaks = max(250_000, int(rm_total_peaks * 0.12))
+            largest_chrom_groups = largest_chrom_peaks // num_reps
+            rm_peak_mb = 180.0 + (
+                largest_chrom_peaks * 24.0
+                + largest_chrom_groups * (24.0 * num_reps + 32.0)
+                + est_groups * 8.0
+            ) / bytes_per_mb
+            input_spool_bytes = rm_total_peaks * 25.0
+            group_spool_bytes = est_groups * (20.0 * num_reps + 33.0)
+            median_spool_bytes = rm_total_peaks * 8.0 + est_groups * 12.0
+            if args.repmatch_method == "all":
+                temp_disk_bytes = input_spool_bytes + group_spool_bytes + median_spool_bytes
+            else:
+                temp_disk_bytes = (
+                    max(input_spool_bytes, group_spool_bytes)
+                    + 0.12 * min(input_spool_bytes, group_spool_bytes)
+                    + median_spool_bytes
+                )
+            rm_temp_disk_mb = temp_disk_bytes / bytes_per_mb
+            rm_tips.append(
+                "RepMatch automatically uses two-pass chromosome disk spooling to keep peak RAM ~1 GB "
+                "while preserving unbiased genome-wide median normalization; point '--temp-dir' / "
+                "'--repmatch-temp-dir' or $TMPDIR to fast local scratch storage."
+            )
+        elif rm_low_mem:
             rm_peak_mb = 180.0 + (rm_total_peaks * 24.0 + est_groups * (24.0 * num_reps + 32.0)) / bytes_per_mb
         else:
             rm_peak_mb = 180.0 + (rm_total_peaks * 320.0 + est_groups * (160.0 * num_reps + 400.0)) / bytes_per_mb
+
         rm_exceeds = (
             sys_ram_mb is not None and rm_peak_mb > 0.70 * sys_ram_mb
         ) or (args.low_memory is False and rm_total_peaks >= 2_000_000)
@@ -789,6 +836,8 @@ def _build_pipeline_resource_estimates(
                 recommended_ram_mb=round(rm_peak_mb * 1.5, 1),
                 system_ram_mb=sys_ram_mb,
                 exceeds_safe_ram=rm_exceeds,
+                tips=rm_tips,
+                estimated_temp_disk_mb=round(rm_temp_disk_mb, 1),
             )
         )
 
@@ -914,6 +963,7 @@ def _run_pipeline_args(args: argparse.Namespace) -> int:
             strand_aware=args.strand_aware,
             generate_plots=not args.no_plots,
             low_memory=rm_low_memory,
+            temp_dir=args.repmatch_temp_dir,
         )
         for res in results:
             n_groups, n_orphans = _repmatch_counts(res)
@@ -1025,6 +1075,16 @@ def suite_main(argv: Sequence[str] | None = None) -> int:
     p_pipe.add_argument("--repmatch-replicates", type=int, default=2)
     p_pipe.add_argument("--repmatch-low-limit", type=int, default=-1000)
     p_pipe.add_argument("--repmatch-up-limit", type=int, default=1000)
+    p_pipe.add_argument(
+        "--repmatch-temp-dir",
+        "--temp-dir",
+        dest="repmatch_temp_dir",
+        default=None,
+        help=(
+            "Directory for RepMatch temporary two-pass chromosome disk spool files on large cohorts "
+            "(>= 10,000,000 total peaks; defaults to $TMPDIR / system temp directory)."
+        ),
+    )
     p_pipe.add_argument("--strand-aware", action="store_true")
     # Shared output options
     p_pipe.add_argument("-p", "--plot-format", choices=["png", "pdf", "svg"], default="pdf")

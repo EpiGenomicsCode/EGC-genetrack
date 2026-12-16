@@ -178,8 +178,8 @@ All three pipeline stages are engineered for bounded-RAM mammalian whole-genome 
 
 - **`genetrack` CLI & `stream_peaks_file()`** stream one chromosome at a time with bounded-RAM BAM/text compaction, 2 Mb capped wide-island convolution windows, zero-`.tolist()` Numba exclusion/scoring, and streaming GFF/BED/scIDX writers — never materializing whole-genome `CalledPeak` objects in RAM.
 - **`cwpair`** defaults to `--low-memory` (compact columnar NumPy + Numba streaming, ~24 B/peak; opt out with `--no-low-memory`), matching legacy/object-mode output byte-for-byte.
-- **`repmatch`** automatically activates `--low-memory` (compact columnar NumPy + Numba matching & streaming writers) whenever total input peaks `>= 1,000,000`, or explicitly via `--low-memory` (opt out with `--no-low-memory`).
-- **Pre-flight sizing (`--estimate-resources`)** is available on `genetrack`, `cwpair`, `repmatch`, and `egc-genetrack {call,pair,repmatch,pipeline}` to inspect peak RAM requirements, system RAM safety thresholds (70%), and workflow tips before running heavy computation. Pass `-v`/`--verbose` on any run to log final peak process RSS (`get_current_max_rss_mb()`).
+- **`repmatch`** automatically activates `--low-memory` (compact columnar NumPy + Numba matching & streaming writers) whenever total input peaks `>= 1,000,000`, and automatically switches to **two-pass out-of-core chromosome disk spooling** (`--temp-dir` / `$TMPDIR`) whenever total input peaks `>= 10,000,000` — keeping peak RAM around **~0.4–1.2 GB** even on 150M-peak mammalian cohorts while preserving **100% exact genome-wide median normalization**.
+- **Pre-flight sizing (`--estimate-resources`)** is available on `genetrack`, `cwpair`, `repmatch`, and `egc-genetrack {call,pair,repmatch,pipeline}` to inspect peak RAM requirements, temporary disk spool requirements, system RAM safety thresholds (70%), and workflow tips before running heavy computation. Pass `-v`/`--verbose` on any run to log final peak process RSS (`get_current_max_rss_mb()`).
 
 ### Measured Memory Improvements (Before vs. After)
 
@@ -193,28 +193,45 @@ Measured in isolated subprocesses on Apple Silicon (Python 3.12; reproduce via `
 
 ### Mammalian Nucleosome RAM Sizing Guide (1M–15M Peaks/Sample × 6–10 Samples)
 
-`genetrack` (streaming) and `cwpair` (`--low-memory`) process one file / one chromosome at a time and stay well below **1–2 GB RAM** even on full mammalian genomes. Peak cohort memory is governed by **`repmatch`** holding all replicates in memory for multi-way matching:
+All three stages stay around **~0.5–1.2 GB peak RAM** even on whole-genome mammalian nucleosome cohorts. At `>= 10,000,000` total input peaks, `repmatch --low-memory` (including auto `--low-memory`) automatically engages **two-pass out-of-core chromosome disk spooling**: Pass 1 streams inputs into per-chromosome binary spools, matches one chromosome at a time (immediately streaming `orphan.txt`), and records exact genome-wide replicate value vectors; Pass 2 computes exact genome-wide replicate medians and streams `summary`, `detail.txt`, and `key.txt` while unlinking temporary files immediately:
 
-| Cohort Scale (Peaks/Sample × Replicates) | Total Input Peaks | `repmatch --low-memory` Est. Peak (Recommended RAM) | Standard Object Mode (`--no-low-memory`) Est. Peak | Recommended Node / Strategy |
-|---|---|---|---|---|
-| **1M × 6 samples** | 6,000,000 | **~485 MB** *(rec. ~0.7 GB)* | ~3.2 GB *(rec. ~4.8 GB)* | Any laptop / 4 GB+ node (auto `--low-memory`) |
-| **5M × 6 samples** | 30,000,000 | **~1.7 GB** *(rec. ~2.5 GB)* | ~15.5 GB *(rec. ~23.2 GB)* | 8 GB+ laptop/node with `--low-memory --no-plots` |
-| **10M × 8 samples** | 80,000,000 | **~4.1 GB** *(rec. ~6.1 GB)* | ~39.7 GB *(rec. ~59.5 GB)* | 16 GB+ node with `--low-memory --no-plots`, or shard per chromosome on `<16 GB` nodes |
-| **15M × 10 samples** | 150,000,000 | **~7.3 GB** *(rec. ~11.0 GB)* | ~72.8 GB *(rec. ~109.2 GB)* | 16–32 GB node with `--low-memory --no-plots`, or shard per chromosome on `<16 GB` nodes |
+| Cohort Scale (Peaks/Sample × Replicates) | Total Input Peaks | `repmatch --low-memory` Est. Peak RAM | Est. Temp Disk Spool (`--temp-dir` / `$TMPDIR`) | Standard Object Mode (`--no-low-memory`) Est. Peak | Recommended Node / Strategy |
+|---|---|---|---|---|---|
+| **1M × 6 samples** | 6,000,000 | **~485 MB** *(in-memory compact)* | `0` *(below 10M spool threshold)* | ~3.2 GB *(rec. ~4.8 GB)* | Any laptop / `>= 2 GB` node (auto `--low-memory`) |
+| **5M × 6 samples** | 30,000,000 | **~0.39 GB** *(two-pass disk-spooled)* | **~1.1 GB** | ~15.5 GB *(rec. ~23.2 GB)* | Any laptop / `>= 2 GB` RAM with `--low-memory --no-plots` + fast `--temp-dir` |
+| **10M × 8 samples** | 80,000,000 | **~0.73 GB** *(two-pass disk-spooled)* | **~2.8 GB** | ~39.7 GB *(rec. ~59.5 GB)* | **`>= 2 GB` RAM** with `--low-memory --no-plots` + `--temp-dir` on fast local scratch |
+| **15M × 10 samples** | 150,000,000 | **~1.15 GB** *(two-pass disk-spooled)* | **~5.2 GB** | ~72.8 GB *(rec. ~109.2 GB)* | **`>= 2–4 GB` RAM** with `--low-memory --no-plots` + `--temp-dir` on fast local scratch |
 
 ### Operational Guidance for Large Mammalian Cohorts
 
-1. **Check RAM before launching (`--estimate-resources`)**:
+1. **Check RAM and temp disk before launching (`--estimate-resources`)**:
    ```bash
    genetrack --estimate-resources sample_rep*.bam
    cwpair --estimate-resources rep1_peaks.gff
    repmatch --estimate-resources --low-memory cwpair_rep*/S_*.gff
    egc-genetrack pipeline --estimate-resources sample_rep*.bam
    ```
-2. **Filter weak background calls upstream**: Raise `genetrack -F/--filter` (e.g., `-F 3` or `-F 5`) or `cwpair -f/-F` to remove low-count noise peaks before multi-replicate matching; this shrinks both RAM and runtime linearly.
-3. **Prefer single-method & `--no-plots` on multi-million-peak runs**: Use `-m closest` or `-m largest` (avoiding `-m all`, which retains input arrays across two passes) and pass `--no-plots` to skip matplotlib rendering overhead.
-4. **Per-chromosome sharding on `<16 GB` nodes** (e.g., running `genetrack -c chr1 ...` and sharded `repmatch` per chromosome) cuts peak RAM by ~10× (under 1 GB/chromosome for human/mouse).
-   > **Caveat on median normalization:** `repmatch` normalizes read counts across replicates using the median of matched peaks across all chromosomes in the run. Running `repmatch` independently per chromosome normalizes each chromosome to its own per-chromosome replicate median rather than the genome-wide replicate median; if exact genome-wide median-ratio scaling is required across chromosomes, either run genome-wide `repmatch --low-memory` on a `>=16 GB` node or rescale per-chromosome outputs afterward using the genome-wide replicate medians.
+2. **Always run `repmatch` genome-wide (never normalize per chromosome) and point `--temp-dir` / `$TMPDIR` to fast local scratch**:
+   `repmatch` intentionally computes replicate normalization medians **genome-wide** across all matched groups before writing normalized counts. Splitting replicates and running `repmatch` independently per chromosome introduces systematic normalization bias across chromosomes due to sex-chromosome ploidy (`chrX`/`chrY` in male vs. female samples), high-copy mitochondrial DNA (`chrM`), somatic aneuploidy / copy-number alterations, regional GC/chromatin accessibility differences, and low-count unplaced contigs. With automatic two-pass chromosome disk spooling (`>= 10M` total peaks), genome-wide `repmatch --low-memory` stays around **~0.73–1.15 GB RAM** without sacrificing exact genome-wide median normalization — simply point `--temp-dir` (or `--repmatch-temp-dir` in `egc-genetrack pipeline`, or `$TMPDIR`) to fast local SSD/NVMe scratch storage with at least `1.25×` the reported `Estimated temp disk spool:` headroom:
+   ```bash
+   repmatch --low-memory --temp-dir /scratch/repmatch_tmp --no-plots \
+       -m closest -d 20 -r 4 --output-dir repmatch_out cwpair_rep*/S_*.gff
+   ```
+3. **Filter weak background calls upstream**: Raise `genetrack -F/--filter` (e.g., `-F 3` or `-F 5`) or `cwpair -f/-F` to remove low-count noise peaks before multi-replicate matching; this shrinks runtime, disk spool size, and output size linearly.
+4. **Prefer single-method & `--no-plots` on multi-million-peak runs**: Use `-m closest` or `-m largest` (avoiding `-m all`, which runs two spooled passes and retains both input and group temp files concurrently) and pass `--no-plots` to skip matplotlib rendering overhead.
+
+---
+
+## Coordinate & Exclusion-Zone Boundary Semantics
+
+1. **Exact Chunk & Active-Island Boundary Invariance**:
+   - `genetrack` partitions each strand into independent active islands whenever consecutive read coordinates are separated by more than `2 * half_width + exclusion + max_w + 4` bp (where `half_width = max(1, round(5 * sigma))` and `max_w = max(neg_w, pos_w)`). Reads across such a gap cannot influence each other's Gaussian kernel, exclusion zone, or read-counting window.
+   - Islands wider than the bounded convolution window are processed in half-open `[proc_start, proc_end)` sub-chunks with explicit left/right halo overlap, and candidate lists are flushed mid-island **only** when the gap between the next candidate and the previous buffered candidate is strictly greater than `excl_half = exclusion // 2`. As a result, exclusion domino chains are never split across sub-chunk boundaries — even when `-e > 5 * sigma` (such as nucleosome calling with `-s 5 -e 147`) — guaranteeing exact bit-for-bit invariance against unchunked whole-chromosome calling.
+2. **Inclusive Summit-Exclusion Geometry**:
+   - Greedy exclusion removes every lower-ranked candidate within the closed interval `[p - exclusion // 2, p + exclusion // 2]` around each accepted summit `p` (so `-e 20` excludes `±10 bp` and `-e 147` excludes `±73 bp`), matching legacy `genetrack_v2.py` exclusion geometry.
+3. **Chromosome Left-Edge Clamping, Asymmetric `-u`/`-d` Widths, and Phased Nucleosome `repmatch -d`**:
+   - Genomic coordinates are 1-based and left-clamped at the chromosome start (`start = max(1, p - neg_w)`), while peak read counts and `stddev` are computed over the exact unclipped coordinate window `[p - neg_w, p + pos_w]` (where `neg_w = up_width` and `pos_w = down_width` on `+`, swapped on `-`, defaulting to `exclusion // 2`). Note that when asymmetric `-u`/`-d` widths are used, `(start + end) // 2` shifts away from the summit `p`; use symmetric `-u`/`-d` (or `cwpair` pairing) when passing intervals directly into midpoint-based `repmatch`.
+   - In `repmatch`, multi-replicate group enlargement uses single-linkage window expansion `[min_mid - d, max_mid + d]` across replicates. For tightly phased nucleosome arrays (~147–190 bp spacing) across **6–10 biological replicates**, a wide `-d 50` window can bridge adjacent nucleosomes via intermediate-replicate chaining; prefer `-d 20` to `-d 25` (optionally with `-s 5` iterative stepping) for mammalian nucleosome cohorts.
 
 ---
 

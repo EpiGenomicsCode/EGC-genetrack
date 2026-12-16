@@ -687,3 +687,60 @@ def test_cli_genetrack_streaming_path_end_to_end_on_toy_bams(
     assert "Stage 3 [repmatch closest]: 3 matched groups, 3 orphans" in pipe_proc.stderr
     assert "Peak process RSS:" in pipe_proc.stderr
     assert (pipe_dir / "repmatch" / "summary.gff").exists()
+
+
+def test_cli_repmatch_low_memory_temp_dir_clean(
+    toy_replicate_bams: list[Path],
+    tmp_path: Path,
+) -> None:
+    """repmatch --low-memory --temp-dir and pipeline --repmatch-temp-dir succeed and leave temp dirs clean."""
+    rm_inputs = [
+        str(DATA_DIR / "toy_cwpair_rep1.gff"),
+        str(DATA_DIR / "toy_cwpair_rep2.gff"),
+        str(DATA_DIR / "toy_cwpair_rep3.gff"),
+    ]
+    out_dir = tmp_path / "rm_temp_out"
+    spool_dir = tmp_path / "rm_spool_dir"
+    spool_dir.mkdir()
+
+    proc = subprocess.run(
+        [
+            _cli_exe("repmatch"),
+            "-m", "closest",
+            "-d", "50",
+            "-r", "2",
+            "--low-memory",
+            "--temp-dir", str(spool_dir),
+            "--no-plots",
+            "--output-dir", str(out_dir),
+            *rm_inputs,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for fname in ("summary.gff", "detail.txt", "orphan.txt", "key.txt"):
+        assert (out_dir / fname).exists()
+    assert "RepMatch (closest): 4 matched groups, 3 orphans" in proc.stderr
+    assert list(spool_dir.iterdir()) == []
+
+    pipe_dir = tmp_path / "pipe_temp_out"
+    pipe_spool = tmp_path / "pipe_spool_dir"
+    pipe_spool.mkdir()
+    pipe_proc = subprocess.run(
+        [
+            _cli_exe("egc-genetrack"),
+            "pipeline",
+            "-o", str(pipe_dir),
+            "--low-memory",
+            "--repmatch-temp-dir", str(pipe_spool),
+            "--no-plots",
+            *[str(p) for p in toy_replicate_bams],
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert (pipe_dir / "repmatch" / "summary.gff").exists()
+    assert "Stage 3 [repmatch closest]: 3 matched groups, 3 orphans" in pipe_proc.stderr
+    assert list(pipe_spool.iterdir()) == []
