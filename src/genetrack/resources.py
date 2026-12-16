@@ -57,6 +57,7 @@ class ResourceEstimate:
     exceeds_safe_ram: bool
     warnings: list[str] = field(default_factory=list)
     tips: list[str] = field(default_factory=list)
+    estimated_temp_disk_mb: float = 0.0
 
 
 def detect_system_ram_bytes() -> int | None:
@@ -465,19 +466,28 @@ def estimate_repmatch_resources(
     *,
     low_memory: bool | None = None,
     method: str = "closest",
+    spool_threshold: int = 10_000_000,
     system_ram_bytes: int | None = None,
 ) -> ResourceEstimate:
-    """Estimate peak RAM and recommendations for a RepMatch multi-replicate cohort.
+    """Estimate peak RAM, temp disk spool, and recommendations for a RepMatch cohort.
 
-    Explicitly models both:
-    - Compact ``--low-memory`` mode (~24 B/input peak + ~(24 * R + 32) B/matched
-      group + ~180 MB baseline)
+    Explicitly models three execution tiers:
+    - Two-pass disk-spooled ``--low-memory`` mode (``total_peaks >= spool_threshold``):
+      largest-chromosome working set (~12% of total peaks) + single-replicate
+      genome-wide median buffer (``est_groups * 8 B``) + ~180 MB baseline, while
+      preserving **100% exact genome-wide median normalization**.
+    - In-memory compact ``--low-memory`` mode (~24 B/input peak + ~(24 * R + 32) B/matched
+      group + ~180 MB baseline).
     - Full Python-object mode (~320 B/input peak + ~(160 * R + 400) B/group +
-      ~180 MB baseline)
+      ~180 MB baseline).
 
     When ``low_memory is None``, treats mode as ``"auto"``, activating compact
-    mode at ``>= 1,000,000`` total input peaks.
+    mode at ``>= 1,000,000`` total input peaks and disk spooling at
+    ``>= spool_threshold`` total input peaks.
     """
+    if spool_threshold < 0:
+        raise ValueError(f"spool_threshold must be >= 0, got {spool_threshold}")
+
     files = _normalize_input_paths(
         input_paths,
         peak_files_only=True,
@@ -492,26 +502,76 @@ def estimate_repmatch_resources(
 
     if low_memory is None:
         effective_low_memory = total_peaks >= 1_000_000
-        mode_label = (
-            "auto -> low-memory (compact NumPy/Numba)"
-            if effective_low_memory
-            else "auto -> standard (Python objects)"
-        )
     elif low_memory:
         effective_low_memory = True
-        mode_label = "low-memory (compact NumPy/Numba)"
     else:
         effective_low_memory = False
+
+    use_spool = effective_low_memory and (
+        spool_threshold == 0 or total_peaks >= spool_threshold
+    )
+
+    if low_memory is None:
+        if use_spool:
+            mode_label = "auto -> low-memory + disk-spooled (genome-wide medians)"
+        elif effective_low_memory:
+            mode_label = "auto -> low-memory (compact NumPy/Numba)"
+        else:
+            mode_label = "auto -> standard (Python objects)"
+    elif low_memory:
+        if use_spool:
+            mode_label = "low-memory + disk-spooled (genome-wide medians)"
+        else:
+            mode_label = "low-memory (compact NumPy/Numba)"
+    else:
         mode_label = "standard (Python objects)"
 
     baseline_mb = 180.0
     compact_bytes = total_peaks * 24.0 + est_groups * (24.0 * num_reps + 32.0)
     compact_peak_mb = baseline_mb + (compact_bytes / _BYTES_PER_MB)
 
+    # Largest single chromosome working set (~12% of a mammalian genome, floor 250k)
+    # plus a single-replicate genome-wide float64 median buffer (est_groups * 8 B).
+    if total_peaks <= 250_000:
+        largest_chrom_peaks = total_peaks
+    else:
+        largest_chrom_peaks = max(250_000, int(total_peaks * 0.12))
+    largest_chrom_groups = (largest_chrom_peaks // num_reps) if num_reps >= 2 else 0
+    spooled_working_bytes = (
+        largest_chrom_peaks * 24.0
+        + largest_chrom_groups * (24.0 * num_reps + 32.0)
+        + est_groups * 8.0
+    )
+    spooled_peak_mb = baseline_mb + (spooled_working_bytes / _BYTES_PER_MB)
+
     full_bytes = total_peaks * 320.0 + est_groups * (160.0 * num_reps + 400.0)
     full_peak_mb = baseline_mb + (full_bytes / _BYTES_PER_MB)
 
-    estimated_peak_mb = compact_peak_mb if effective_low_memory else full_peak_mb
+    if use_spool:
+        estimated_peak_mb = spooled_peak_mb
+        # Temp disk spool: input binary records (25 B/peak) + per-chrom matched
+        # group NPZ ((20*R + 33) B/group) + genome-wide median value buffers
+        # (8 B/peak + 12 B/group). Single-method runs unlink per-chrom input
+        # spools progressively as matched groups are written.
+        input_spool_bytes = total_peaks * 25.0
+        group_spool_bytes = est_groups * (20.0 * num_reps + 33.0)
+        median_spool_bytes = total_peaks * 8.0 + est_groups * 12.0
+        if method == "all":
+            temp_disk_bytes = input_spool_bytes + group_spool_bytes + median_spool_bytes
+        else:
+            temp_disk_bytes = (
+                max(input_spool_bytes, group_spool_bytes)
+                + 0.12 * min(input_spool_bytes, group_spool_bytes)
+                + median_spool_bytes
+            )
+        estimated_temp_disk_mb = temp_disk_bytes / _BYTES_PER_MB
+    elif effective_low_memory:
+        estimated_peak_mb = compact_peak_mb
+        estimated_temp_disk_mb = 0.0
+    else:
+        estimated_peak_mb = full_peak_mb
+        estimated_temp_disk_mb = 0.0
+
     recommended_ram_mb = estimated_peak_mb * 1.5
     sys_ram_mb = _resolve_system_ram_mb(system_ram_bytes)
 
@@ -523,11 +583,20 @@ def estimate_repmatch_resources(
     tips: list[str] = []
 
     if not effective_low_memory and total_peaks >= 1_000_000:
+        low_mem_alt_mb = (
+            spooled_peak_mb
+            if (spool_threshold == 0 or total_peaks >= spool_threshold)
+            else compact_peak_mb
+        )
         warnings.append(
             f"Full Python-object mode for {total_peaks:,} peaks across {num_reps} replicates "
-            f"requires ~{_format_mb(full_peak_mb)} RAM (vs ~{_format_mb(compact_peak_mb)} in --low-memory mode)."
+            f"requires ~{_format_mb(full_peak_mb)} RAM (vs ~{_format_mb(low_mem_alt_mb)} in --low-memory mode)."
         )
-        tips.append("Enable '--low-memory' to switch to compact NumPy/Numba matching (~10x lower RAM).")
+        tips.append(
+            "Enable '--low-memory' to switch to compact NumPy/Numba matching "
+            "(with automatic two-pass chromosome disk spooling on large cohorts to keep "
+            "peak RAM ~1 GB while preserving unbiased genome-wide median normalization)."
+        )
 
     if sys_ram_mb is not None and estimated_peak_mb > _SAFE_RAM_FRACTION * sys_ram_mb:
         warnings.append(
@@ -541,25 +610,18 @@ def estimate_repmatch_resources(
             f"{total_peaks:,}-peak ({num_reps}-replicate) cohort."
         )
 
-    # Extreme mammalian nucleosome cohorts (e.g. 10M-15M peaks x 6-10 replicates)
-    # on RAM-constrained nodes (< 16 GB).
-    is_extreme_cohort = total_peaks >= 50_000_000 or (
-        num_reps >= 6 and est_groups >= 5_000_000
-    )
-    if is_extreme_cohort and (sys_ram_mb is not None and sys_ram_mb < 16.0 * 1024.0):
-        warnings.append(
-            f"Extreme mammalian cohort ({total_peaks:,} total peaks across {num_reps} replicates) "
-            f"on a RAM-constrained node ({_format_mb(sys_ram_mb)} < 16 GB)."
-        )
+    if use_spool and total_peaks > 0:
+        scratch_rec_mb = estimated_temp_disk_mb * 1.25
         tips.append(
-            "Shard inputs per chromosome and run RepMatch per chromosome on <16 GB nodes "
-            "(note: per-chromosome sharding normalizes medians per chromosome rather than "
-            "genome-wide unless rescaled afterward using genome-wide replicate medians)."
+            f"RepMatch automatically uses two-pass chromosome disk spooling to keep peak RAM ~1 GB "
+            f"while preserving unbiased genome-wide median normalization; point '--temp-dir' or "
+            f"$TMPDIR to fast local scratch storage with at least {_format_mb(scratch_rec_mb)} free."
         )
-    elif is_extreme_cohort:
+    elif total_peaks >= 10_000_000:
         tips.append(
-            "For <16 GB nodes, shard inputs per chromosome (note: per-chromosome sharding "
-            "normalizes medians per chromosome rather than genome-wide unless rescaled afterward)."
+            "Use '--low-memory' with '--temp-dir' / $TMPDIR on fast scratch storage so RepMatch "
+            "automatically uses two-pass chromosome disk spooling (~1 GB peak RAM) while "
+            "preserving unbiased genome-wide median normalization."
         )
 
     if total_peaks >= 1_000_000:
@@ -568,10 +630,16 @@ def estimate_repmatch_resources(
             "cohort size and runtime."
         )
     if method == "all" and total_peaks >= 1_000_000:
-        tips.append(
-            "Using '-m all' keeps input arrays in memory across both 'closest' and 'largest' passes; "
-            "run a single method ('-m closest' or '-m largest') to minimize peak RAM."
-        )
+        if use_spool:
+            tips.append(
+                "Using '-m all' runs two spooled passes over the temporary chromosome files; "
+                "run a single method ('-m closest' or '-m largest') to cut runtime and temp disk usage."
+            )
+        else:
+            tips.append(
+                "Using '-m all' keeps input arrays in memory across both 'closest' and 'largest' passes; "
+                "run a single method ('-m closest' or '-m largest') to minimize peak RAM."
+            )
     if total_peaks >= 1_000_000 and effective_low_memory:
         tips.append("Pass '--no-plots' on large runs to skip matplotlib memory and rendering overhead.")
 
@@ -591,6 +659,7 @@ def estimate_repmatch_resources(
         exceeds_safe_ram=exceeds_safe,
         warnings=warnings,
         tips=tips,
+        estimated_temp_disk_mb=round(estimated_temp_disk_mb, 1),
     )
 
 
@@ -603,6 +672,8 @@ def format_resource_report(est: ResourceEstimate) -> str:
         f"  Estimated peak RAM: {_format_mb(est.estimated_peak_mb)} "
         f"(recommended: {_format_mb(est.recommended_ram_mb)})",
     ]
+    if est.estimated_temp_disk_mb > 0.0:
+        lines.append(f"  Estimated temp disk spool: {_format_mb(est.estimated_temp_disk_mb)}")
     if est.system_ram_mb is not None:
         status = "EXCEEDS SAFE THRESHOLD (>70% RAM)" if est.exceeds_safe_ram else "within safe RAM threshold"
         lines.append(f"  System RAM: {_format_mb(est.system_ram_mb)} [{status}]")

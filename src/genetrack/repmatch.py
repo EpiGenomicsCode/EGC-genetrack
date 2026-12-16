@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import gzip
@@ -17,14 +17,20 @@ import logging
 import math
 from pathlib import Path
 import re
+import struct
 import sys
-from typing import TextIO
+import tempfile
+from typing import BinaryIO, TextIO
 
 import numpy as np
 from numpy.typing import NDArray
 
 from .models import MatchedGroup, RepMatchResult, ReplicatePeak
-from .resources import estimate_repmatch_resources, format_resource_report
+from .resources import (
+    count_peak_records_fast,
+    estimate_repmatch_resources,
+    format_resource_report,
+)
 
 try:
     from numba import njit
@@ -56,6 +62,19 @@ _CW_DISTANCE_RE = re.compile(r"(?:^|;)\s*cw_distance\s*=\s*([+-]?\d+(?:\.\d+)?)"
 _NATURAL_CHUNK_RE = re.compile(r"(\d+)")
 _STRAND_ENCODE: dict[str, int] = {".": 0, "+": 1, "-": 2}
 _STRAND_DECODE: tuple[str, str, str] = (".", "+", "-")
+_SPOOL_RECORD_STRUCT = struct.Struct("<ibiqd")
+_SPOOL_RECORD_DTYPE = np.dtype(
+    [
+        ("rep_idx", "<i4"),
+        ("strand", "<i1"),
+        ("dist", "<i4"),
+        ("mid", "<i8"),
+        ("val", "<f8"),
+    ],
+    align=False,
+)
+_SPOOL_BUF_FLUSH_BYTES = 65_536
+_SPOOL_MAX_OPEN_FILES = 64
 
 
 def _natural_chrom_key(chrom: str) -> tuple[int, int | tuple[tuple[int, int | str], ...], str]:
@@ -1966,6 +1985,49 @@ def _median_float_inplace(arr: NDArray[np.float64]) -> float:
     return float((arr[mid - 1] + arr[mid]) * 0.5)
 
 
+def _median_int32_as_float_inplace(arr: NDArray[np.int32]) -> float:
+    n = int(arr.size)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    if n % 2 == 1:
+        arr.partition(mid)
+        return float(arr[mid])
+    arr.partition((mid - 1, mid))
+    return (float(arr[mid - 1]) + float(arr[mid])) * 0.5
+
+
+def _compute_compact_scales(
+    rep_ids: list[int],
+    replicate_medians: dict[int, float],
+    matched_counts: list[int],
+    global_median: float,
+    total_groups: int,
+) -> NDArray[np.float64]:
+    num_reps = len(rep_ids)
+    scales = np.empty(num_reps, dtype=np.float64)
+    warned_zero_global = False
+    for ri, r_id in enumerate(rep_ids):
+        rep_med = replicate_medians[r_id]
+        if rep_med > 0.0 and global_median > 0.0:
+            scales[ri] = global_median / rep_med
+        elif global_median == 0.0:
+            if not warned_zero_global and total_groups > 0:
+                logger.warning(
+                    "Global replicate median is 0.0; setting normalized values to 0.0."
+                )
+                warned_zero_global = True
+            scales[ri] = 0.0
+        else:
+            if matched_counts[ri] > 0:
+                logger.warning(
+                    "Replicate %d has median 0.0; using raw value without median scaling.",
+                    r_id,
+                )
+            scales[ri] = 1.0
+    return scales
+
+
 def _match_compact_partitions(
     partitions: dict[tuple[str, str], dict[int, _CompactRepArrays]],
     *,
@@ -2117,6 +2179,53 @@ def _write_key_compact(
         fh.write(f"# total_orphans\t{total_orphans}\n")
 
 
+def _write_summary_block_to_fh(
+    fh: TextIO,
+    chrom: str,
+    grp_val: NDArray[np.float64],
+    grp_center: NDArray[np.int64],
+    grp_nreps: NDArray[np.int32],
+    grp_vsum: NDArray[np.float64],
+    grp_med_dist: NDArray[np.int32],
+    grp_pp_dist: NDArray[np.int64],
+    grp_strand: NDArray[np.int8],
+    scales: NDArray[np.float64],
+    *,
+    is_gff: bool,
+) -> None:
+    n = int(grp_center.size)
+    if n == 0:
+        return
+    strand_decode = _STRAND_DECODE
+    chunk_size = 4096
+    for start_i in range(0, n, chunk_size):
+        end_i = min(n, start_i + chunk_size)
+        norm_vals = _compute_group_norm_values(grp_val[start_i:end_i], scales).tolist()
+        centers = grp_center[start_i:end_i].tolist()
+        nreps_l = grp_nreps[start_i:end_i].tolist()
+        vsums = grp_vsum[start_i:end_i].tolist()
+        med_dists = grp_med_dist[start_i:end_i].tolist()
+        pp_dists = grp_pp_dist[start_i:end_i].tolist()
+        strands = grp_strand[start_i:end_i].tolist()
+
+        if is_gff:
+            lines = [
+                f"{chrom}\trepmatch\t.\t{c}\t{c + 1}\t{nv:.4f}\t{strand_decode[st]}\t.\t"
+                f"cw_distance={md};replicates={nr};value_sum={vs:.4f};peakpeak_distance={pp}\n"
+                for c, nv, st, md, nr, vs, pp in zip(
+                    centers, norm_vals, strands, med_dists, nreps_l, vsums, pp_dists
+                )
+            ]
+        else:
+            lines = [
+                f"{chrom}\t{c}\t{c}\t{c + 1}\t{nv:.4f}\t{vs:.4f}\t{md}\t{nr}\t{pp}\t{strand_decode[st]}\n"
+                for c, nv, vs, md, nr, pp, st in zip(
+                    centers, norm_vals, vsums, med_dists, nreps_l, pp_dists, strands
+                )
+            ]
+        fh.writelines(lines)
+
+
 def _write_summary_compact(
     blocks: list[_ChromMatchBlock],
     scales: NDArray[np.float64],
@@ -2125,8 +2234,6 @@ def _write_summary_compact(
 ) -> None:
     fmt_lower = fmt.lower()
     is_gff = fmt_lower in {"gff", "gff3"}
-    strand_decode = _STRAND_DECODE
-    chunk_size = 4096
 
     with output_path.open("w", encoding="utf-8") as fh:
         if not is_gff:
@@ -2135,44 +2242,22 @@ def _write_summary_compact(
                 "median_distance\tnum_replicates\tpeakpeak_distance\tstrand\n"
             )
         for blk in blocks:
-            n = int(blk.grp_center.size)
-            if n == 0:
-                continue
-            chrom = blk.chrom
-            for start_i in range(0, n, chunk_size):
-                end_i = min(n, start_i + chunk_size)
-                norm_vals = _compute_group_norm_values(blk.grp_val[start_i:end_i], scales).tolist()
-                centers = blk.grp_center[start_i:end_i].tolist()
-                nreps_l = blk.grp_nreps[start_i:end_i].tolist()
-                vsums = blk.grp_vsum[start_i:end_i].tolist()
-                med_dists = blk.grp_med_dist[start_i:end_i].tolist()
-                pp_dists = blk.grp_pp_dist[start_i:end_i].tolist()
-                strands = blk.grp_strand[start_i:end_i].tolist()
-
-                if is_gff:
-                    lines = [
-                        f"{chrom}\trepmatch\t.\t{c}\t{c + 1}\t{nv:.4f}\t{strand_decode[st]}\t.\t"
-                        f"cw_distance={md};replicates={nr};value_sum={vs:.4f};peakpeak_distance={pp}\n"
-                        for c, nv, st, md, nr, vs, pp in zip(
-                            centers, norm_vals, strands, med_dists, nreps_l, vsums, pp_dists
-                        )
-                    ]
-                else:
-                    lines = [
-                        f"{chrom}\t{c}\t{c}\t{c + 1}\t{nv:.4f}\t{vs:.4f}\t{md}\t{nr}\t{pp}\t{strand_decode[st]}\n"
-                        for c, nv, vs, md, nr, pp, st in zip(
-                            centers, norm_vals, vsums, med_dists, nreps_l, pp_dists, strands
-                        )
-                    ]
-                fh.writelines(lines)
+            _write_summary_block_to_fh(
+                fh,
+                blk.chrom,
+                blk.grp_val,
+                blk.grp_center,
+                blk.grp_nreps,
+                blk.grp_vsum,
+                blk.grp_med_dist,
+                blk.grp_pp_dist,
+                blk.grp_strand,
+                scales,
+                is_gff=is_gff,
+            )
 
 
-def _write_detail_compact(
-    blocks: list[_ChromMatchBlock],
-    rep_ids: list[int],
-    scales: NDArray[np.float64],
-    output_path: Path,
-) -> None:
+def _detail_header_line(rep_ids: list[int]) -> str:
     header_cols = [
         "chrom",
         "midpoint",
@@ -2193,80 +2278,872 @@ def _write_detail_compact(
                 f"rep{r}_id",
             ]
         )
+    return "\t".join(header_cols) + "\n"
 
+
+def _write_detail_block_to_fh(
+    fh: TextIO,
+    chrom: str,
+    grp_mid: NDArray[np.int64],
+    grp_val: NDArray[np.float64],
+    grp_dist: NDArray[np.int32],
+    grp_center: NDArray[np.int64],
+    grp_nreps: NDArray[np.int32],
+    grp_vsum: NDArray[np.float64],
+    grp_med_dist: NDArray[np.int32],
+    grp_pp_dist: NDArray[np.int64],
+    rep_ids: list[int],
+    scales: NDArray[np.float64],
+) -> None:
+    n = int(grp_center.size)
+    if n == 0:
+        return
     num_reps = len(rep_ids)
     scales_list = scales.tolist()
     missing_frags = [f"\t.\t.\t.\t.\t.\t{r}" for r in rep_ids]
     isnan = math.isnan
     chunk_size = 4096
 
-    with output_path.open("w", encoding="utf-8") as fh:
-        fh.write("\t".join(header_cols) + "\n")
-        for blk in blocks:
-            n = int(blk.grp_center.size)
-            if n == 0:
-                continue
-            chrom = blk.chrom
-            for start_i in range(0, n, chunk_size):
-                end_i = min(n, start_i + chunk_size)
-                norm_vals = _compute_group_norm_values(blk.grp_val[start_i:end_i], scales).tolist()
-                centers = blk.grp_center[start_i:end_i].tolist()
-                nreps_l = blk.grp_nreps[start_i:end_i].tolist()
-                vsums = blk.grp_vsum[start_i:end_i].tolist()
-                med_dists = blk.grp_med_dist[start_i:end_i].tolist()
-                pp_dists = blk.grp_pp_dist[start_i:end_i].tolist()
-                mids_rows = blk.grp_mid[start_i:end_i].tolist()
-                vals_rows = blk.grp_val[start_i:end_i].tolist()
-                dists_rows = blk.grp_dist[start_i:end_i].tolist()
+    for start_i in range(0, n, chunk_size):
+        end_i = min(n, start_i + chunk_size)
+        norm_vals = _compute_group_norm_values(grp_val[start_i:end_i], scales).tolist()
+        centers = grp_center[start_i:end_i].tolist()
+        nreps_l = grp_nreps[start_i:end_i].tolist()
+        vsums = grp_vsum[start_i:end_i].tolist()
+        med_dists = grp_med_dist[start_i:end_i].tolist()
+        pp_dists = grp_pp_dist[start_i:end_i].tolist()
+        mids_rows = grp_mid[start_i:end_i].tolist()
+        vals_rows = grp_val[start_i:end_i].tolist()
+        dists_rows = grp_dist[start_i:end_i].tolist()
 
-                lines: list[str] = []
-                for gi in range(end_i - start_i):
-                    parts = [
-                        f"{chrom}\t{centers[gi]}\t{norm_vals[gi]:.4f}\t{vsums[gi]:.4f}\t"
-                        f"{med_dists[gi]}\t{nreps_l[gi]}\t{pp_dists[gi]}"
-                    ]
-                    m_row = mids_rows[gi]
-                    v_row = vals_rows[gi]
-                    d_row = dists_rows[gi]
-                    for ri in range(num_reps):
-                        v = v_row[ri]
-                        if isnan(v):
-                            parts.append(missing_frags[ri])
-                        else:
-                            sc = scales_list[ri]
-                            nv = 0.0 if sc == 0.0 else (v * sc)
-                            parts.append(
-                                f"\t{chrom}\t{m_row[ri]}\t{d_row[ri]}\t{v:.4f}\t{nv:.4f}\t{rep_ids[ri]}"
-                            )
-                    parts.append("\n")
-                    lines.append("".join(parts))
-                fh.writelines(lines)
+        lines: list[str] = []
+        for gi in range(end_i - start_i):
+            parts = [
+                f"{chrom}\t{centers[gi]}\t{norm_vals[gi]:.4f}\t{vsums[gi]:.4f}\t"
+                f"{med_dists[gi]}\t{nreps_l[gi]}\t{pp_dists[gi]}"
+            ]
+            m_row = mids_rows[gi]
+            v_row = vals_rows[gi]
+            d_row = dists_rows[gi]
+            for ri in range(num_reps):
+                v = v_row[ri]
+                if isnan(v):
+                    parts.append(missing_frags[ri])
+                else:
+                    sc = scales_list[ri]
+                    nv = 0.0 if sc == 0.0 else (v * sc)
+                    parts.append(
+                        f"\t{chrom}\t{m_row[ri]}\t{d_row[ri]}\t{v:.4f}\t{nv:.4f}\t{rep_ids[ri]}"
+                    )
+            parts.append("\n")
+            lines.append("".join(parts))
+        fh.writelines(lines)
+
+
+def _write_detail_compact(
+    blocks: list[_ChromMatchBlock],
+    rep_ids: list[int],
+    scales: NDArray[np.float64],
+    output_path: Path,
+) -> None:
+    with output_path.open("w", encoding="utf-8") as fh:
+        fh.write(_detail_header_line(rep_ids))
+        for blk in blocks:
+            _write_detail_block_to_fh(
+                fh,
+                blk.chrom,
+                blk.grp_mid,
+                blk.grp_val,
+                blk.grp_dist,
+                blk.grp_center,
+                blk.grp_nreps,
+                blk.grp_vsum,
+                blk.grp_med_dist,
+                blk.grp_pp_dist,
+                rep_ids,
+                scales,
+            )
+
+
+def _write_orphan_block_to_fh(
+    fh: TextIO,
+    chrom: str,
+    orp_mid: NDArray[np.int64],
+    orp_dist: NDArray[np.int32],
+    orp_val: NDArray[np.float64],
+    orp_strand: NDArray[np.int8],
+    orp_rep: NDArray[np.int32],
+) -> None:
+    n = int(orp_mid.size)
+    if n == 0:
+        return
+    strand_decode = _STRAND_DECODE
+    chunk_size = 4096
+    for start_i in range(0, n, chunk_size):
+        end_i = min(n, start_i + chunk_size)
+        mids = orp_mid[start_i:end_i].tolist()
+        dists = orp_dist[start_i:end_i].tolist()
+        vals = orp_val[start_i:end_i].tolist()
+        strands = orp_strand[start_i:end_i].tolist()
+        reps = orp_rep[start_i:end_i].tolist()
+        fh.writelines(
+            f"{chrom}\t{m}\t{d}\t{v:.4f}\t{strand_decode[st]}\t{r}\n"
+            for m, d, v, st, r in zip(mids, dists, vals, strands, reps)
+        )
 
 
 def _write_orphan_compact(
     blocks: list[_ChromMatchBlock],
     output_path: Path,
 ) -> None:
-    strand_decode = _STRAND_DECODE
-    chunk_size = 4096
     with output_path.open("w", encoding="utf-8") as fh:
         fh.write("chrom\tmidpoint\tdistance\tvalue\tstrand\treplicate_id\n")
         for blk in blocks:
-            n = int(blk.orp_mid.size)
-            if n == 0:
-                continue
-            chrom = blk.chrom
-            for start_i in range(0, n, chunk_size):
-                end_i = min(n, start_i + chunk_size)
-                mids = blk.orp_mid[start_i:end_i].tolist()
-                dists = blk.orp_dist[start_i:end_i].tolist()
-                vals = blk.orp_val[start_i:end_i].tolist()
-                strands = blk.orp_strand[start_i:end_i].tolist()
-                reps = blk.orp_rep[start_i:end_i].tolist()
-                fh.writelines(
-                    f"{chrom}\t{m}\t{d}\t{v:.4f}\t{strand_decode[st]}\t{r}\n"
-                    for m, d, v, st, r in zip(mids, dists, vals, strands, reps)
+            _write_orphan_block_to_fh(
+                fh,
+                blk.chrom,
+                blk.orp_mid,
+                blk.orp_dist,
+                blk.orp_val,
+                blk.orp_strand,
+                blk.orp_rep,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Two-pass out-of-core chromosome disk spooling (exact genome-wide medians)
+# ---------------------------------------------------------------------------
+
+
+class _LRUBinaryWriterPool:
+    """Bounded LRU cache of binary append file handles for per-chromosome spooling.
+
+    Caps simultaneous open file descriptors (default 64) so assemblies with
+    thousands of unplaced contigs never exhaust OS open-FD limits.
+    """
+
+    def __init__(self, spool_dir: Path, max_open: int = _SPOOL_MAX_OPEN_FILES) -> None:
+        self._spool_dir = spool_dir
+        self._max_open = max(1, max_open)
+        self._open: OrderedDict[int, BinaryIO] = OrderedDict()
+        self._paths: dict[int, Path] = {}
+
+    def path_for(self, chrom_idx: int) -> Path:
+        path = self._paths.get(chrom_idx)
+        if path is None:
+            path = self._spool_dir / f"chrom_in_{chrom_idx}.bin"
+            self._paths[chrom_idx] = path
+        return path
+
+    def write(self, chrom_idx: int, data: bytes | bytearray) -> None:
+        if not data:
+            return
+        fh = self._open.get(chrom_idx)
+        if fh is not None:
+            self._open.move_to_end(chrom_idx)
+        else:
+            if len(self._open) >= self._max_open:
+                _, old_fh = self._open.popitem(last=False)
+                old_fh.close()
+            fh = self.path_for(chrom_idx).open("ab")
+            self._open[chrom_idx] = fh
+        fh.write(data)
+
+    def close_all(self) -> None:
+        while self._open:
+            _, fh = self._open.popitem(last=False)
+            fh.close()
+
+
+def _spool_replicates_by_chrom(
+    files: Sequence[Path],
+    spool_dir: Path,
+    *,
+    low_limit: int,
+    up_limit: int,
+) -> dict[str, Path]:
+    """Step A: stream each replicate file once into per-chromosome binary spools.
+
+    Writes packed 25-byte records ``(rep_idx: int32, strand_code: int8,
+    dist: int32, mid: int64, val: float64)`` buffered in ~64 KB per-chromosome
+    bytearrays with an LRU handle cache capped at 64 open files.
+    """
+    writer_pool = _LRUBinaryWriterPool(spool_dir, max_open=_SPOOL_MAX_OPEN_FILES)
+    chrom_to_idx: dict[str, int] = {}
+    chrom_paths: dict[str, Path] = {}
+    strand_encode = _STRAND_ENCODE
+    pack_rec = _SPOOL_RECORD_STRUCT.pack
+    flush_bytes = _SPOOL_BUF_FLUSH_BYTES
+
+    try:
+        for rep_idx, file_path in enumerate(files):
+            bufs: dict[int, bytearray] = {}
+            with _open_text(file_path) as fh:
+                for raw_line in fh:
+                    line = raw_line.strip()
+                    if not line or line[0] == "#":
+                        continue
+                    if line[0] in ("t", "T", "b", "B"):
+                        lower = line[:8].lower()
+                        if lower.startswith(("track ", "browser ")):
+                            continue
+
+                    cols = line.split("\t") if "\t" in line else line.split()
+                    ncols = len(cols)
+                    if ncols < 4:
+                        continue
+
+                    if ncols >= 9:
+                        try:
+                            start = int(cols[3])
+                            end = int(cols[4])
+                        except ValueError:
+                            try:
+                                start = _parse_int_tolerant(cols[3])
+                                end = _parse_int_tolerant(cols[4])
+                            except ValueError:
+                                continue
+                        score_tok = cols[5].strip()
+                        if score_tok in {".", ""}:
+                            value = 0.0
+                        else:
+                            try:
+                                value = float(score_tok)
+                            except ValueError:
+                                continue
+                        strand_tok = cols[6].strip()
+                        strand_str = strand_tok if strand_tok in {"+", "-", "."} else "."
+                        midpoint = (start + end) // 2
+                        distance = _parse_cw_distance(cols[8])
+                    elif ncols >= 6:
+                        try:
+                            start0 = _parse_int_tolerant(cols[1])
+                            end0 = _parse_int_tolerant(cols[2])
+                        except ValueError:
+                            continue
+                        score_tok = cols[4].strip()
+                        if score_tok in {".", ""}:
+                            value = 0.0
+                        else:
+                            try:
+                                value = float(score_tok)
+                            except ValueError:
+                                continue
+                        strand_tok = cols[5].strip()
+                        strand_str = strand_tok if strand_tok in {"+", "-", "."} else "."
+                        midpoint = (start0 + 1) if end0 <= start0 else ((start0 + 1 + end0) // 2)
+                        distance = _parse_cw_distance(cols[3])
+                    elif ncols == 5:
+                        col1 = cols[1].strip()
+                        if col1 in {"+", "-", "."}:
+                            try:
+                                start = _parse_int_tolerant(cols[2])
+                                end = _parse_int_tolerant(cols[3])
+                                value = float(cols[4])
+                            except ValueError:
+                                continue
+                            midpoint = (start + end) // 2
+                            distance = 0
+                            strand_str = col1
+                        else:
+                            try:
+                                start = _parse_int_tolerant(cols[1])
+                                end = _parse_int_tolerant(cols[2])
+                                value = float(cols[3])
+                                distance = _parse_int_tolerant(cols[4])
+                            except ValueError:
+                                continue
+                            midpoint = (start + end) // 2
+                            strand_str = "."
+                    else:
+                        try:
+                            start = _parse_int_tolerant(cols[1])
+                            end = _parse_int_tolerant(cols[2])
+                            value = float(cols[3])
+                        except ValueError:
+                            continue
+                        midpoint = (start + end) // 2
+                        distance = 0
+                        strand_str = "."
+
+                    if distance < low_limit or distance > up_limit:
+                        continue
+
+                    raw_chrom = cols[0].strip()
+                    c_idx = chrom_to_idx.get(raw_chrom)
+                    if c_idx is None:
+                        chrom = sys.intern(raw_chrom)
+                        c_idx = len(chrom_to_idx)
+                        chrom_to_idx[chrom] = c_idx
+                        chrom_paths[chrom] = writer_pool.path_for(c_idx)
+
+                    buf = bufs.get(c_idx)
+                    if buf is None:
+                        buf = bytearray()
+                        bufs[c_idx] = buf
+                    buf.extend(pack_rec(rep_idx, strand_encode[strand_str], distance, midpoint, value))
+                    if len(buf) >= flush_bytes:
+                        writer_pool.write(c_idx, buf)
+                        buf.clear()
+
+            for c_idx, buf in bufs.items():
+                if buf:
+                    writer_pool.write(c_idx, buf)
+            bufs.clear()
+    finally:
+        writer_pool.close_all()
+
+    return chrom_paths
+
+
+def _pack_spooled_partition_arrays(
+    part_recs: NDArray[np.void],
+    num_reps: int,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int8],
+]:
+    """Pack spooled structured records for one partition into CSR arrays sorted by ``(mid, -val, dist)``."""
+    rep_idx_arr = part_recs["rep_idx"]
+    counts = np.bincount(rep_idx_arr, minlength=num_reps)
+    rep_offsets = np.zeros(num_reps + 1, dtype=np.int64)
+    np.cumsum(counts[:num_reps], out=rep_offsets[1:])
+    total = int(rep_offsets[num_reps])
+
+    all_mids = np.empty(total, dtype=np.int64)
+    all_vals = np.empty(total, dtype=np.float64)
+    all_dists = np.empty(total, dtype=np.int32)
+    all_strands = np.empty(total, dtype=np.int8)
+
+    if total == 0:
+        return rep_offsets, all_mids, all_vals, all_dists, all_strands
+
+    # Step A streams replicates in ascending rep_idx order, so rep_idx_arr is
+    # monotonic; verify cheaply and fall back to boolean masking if ever unsorted.
+    is_monotonic = bool(total <= 1 or np.all(rep_idx_arr[:-1] <= rep_idx_arr[1:]))
+
+    for r in range(num_reps):
+        n = int(counts[r])
+        if n == 0:
+            continue
+        start = int(rep_offsets[r])
+        end = start + n
+        sub = part_recs[start:end] if is_monotonic else part_recs[rep_idx_arr == r]
+        r_mids = sub["mid"]
+        r_vals = sub["val"]
+        r_dists = sub["dist"]
+        r_strands = sub["strand"]
+        if n > 1:
+            order = np.lexsort((r_dists, -r_vals, r_mids))
+            all_mids[start:end] = r_mids[order]
+            all_vals[start:end] = r_vals[order]
+            all_dists[start:end] = r_dists[order]
+            all_strands[start:end] = r_strands[order]
+        else:
+            all_mids[start] = r_mids[0]
+            all_vals[start] = r_vals[0]
+            all_dists[start] = r_dists[0]
+            all_strands[start] = r_strands[0]
+
+    return rep_offsets, all_mids, all_vals, all_dists, all_strands
+
+
+def _match_single_chrom_spooled(
+    in_path: Path,
+    *,
+    num_reps: int,
+    strand_aware: bool,
+    steps_arr: NDArray[np.int64],
+    num_required: int,
+    method_id: int,
+    unlink_input: bool,
+) -> tuple[
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int64],
+    NDArray[np.int32],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int64],
+    NDArray[np.int8],
+    NDArray[np.int64],
+    NDArray[np.float64],
+    NDArray[np.int32],
+    NDArray[np.int8],
+    NDArray[np.int32],
+]:
+    """Load, match, and sort a single chromosome from its binary spool file."""
+    records = np.fromfile(in_path, dtype=_SPOOL_RECORD_DTYPE)
+    if unlink_input:
+        in_path.unlink(missing_ok=True)
+
+    match_fn = _match_partition_numba if _HAS_NUMBA else _match_partition_python
+
+    if not strand_aware:
+        rep_offsets, all_mids, all_vals, all_dists, all_strands = _pack_spooled_partition_arrays(
+            records, num_reps
+        )
+        del records
+        part_outputs = [
+            match_fn(
+                rep_offsets,
+                all_mids,
+                all_vals,
+                all_dists,
+                all_strands,
+                steps_arr,
+                num_required,
+                method_id,
+            )
+        ]
+        del rep_offsets, all_mids, all_vals, all_dists, all_strands
+    else:
+        # Match exact _strand_sort_key order: "+" (1), "-" (2), "." (0).
+        strands_col = records["strand"]
+        packed_parts = []
+        for sc in (1, 2, 0):
+            mask = strands_col == sc
+            if np.any(mask):
+                packed_parts.append(_pack_spooled_partition_arrays(records[mask], num_reps))
+        del strands_col, records
+
+        part_outputs = []
+        while packed_parts:
+            rep_offsets, all_mids, all_vals, all_dists, all_strands = packed_parts.pop(0)
+            part_outputs.append(
+                match_fn(
+                    rep_offsets,
+                    all_mids,
+                    all_vals,
+                    all_dists,
+                    all_strands,
+                    steps_arr,
+                    num_required,
+                    method_id,
                 )
+            )
+            del rep_offsets, all_mids, all_vals, all_dists, all_strands
+
+    if len(part_outputs) == 1:
+        (
+            grp_mid,
+            grp_val,
+            grp_dist,
+            grp_center,
+            grp_nreps,
+            grp_vsum,
+            grp_med_dist,
+            grp_pp_dist,
+            grp_strand,
+            orp_mid,
+            orp_val,
+            orp_dist,
+            orp_strand,
+            orp_rep,
+        ) = part_outputs[0]
+    else:
+        grp_mid = np.concatenate([o[0] for o in part_outputs], axis=0)
+        grp_val = np.concatenate([o[1] for o in part_outputs], axis=0)
+        grp_dist = np.concatenate([o[2] for o in part_outputs], axis=0)
+        grp_center = np.concatenate([o[3] for o in part_outputs])
+        grp_nreps = np.concatenate([o[4] for o in part_outputs])
+        grp_vsum = np.concatenate([o[5] for o in part_outputs])
+        grp_med_dist = np.concatenate([o[6] for o in part_outputs])
+        grp_pp_dist = np.concatenate([o[7] for o in part_outputs])
+        grp_strand = np.concatenate([o[8] for o in part_outputs])
+        orp_mid = np.concatenate([o[9] for o in part_outputs])
+        orp_val = np.concatenate([o[10] for o in part_outputs])
+        orp_dist = np.concatenate([o[11] for o in part_outputs])
+        orp_strand = np.concatenate([o[12] for o in part_outputs])
+        orp_rep = np.concatenate([o[13] for o in part_outputs])
+    del part_outputs
+
+    if grp_center.size > 1:
+        g_ord = np.lexsort((-grp_vsum, -grp_nreps, grp_center))
+        grp_mid = grp_mid[g_ord]
+        grp_val = grp_val[g_ord]
+        grp_dist = grp_dist[g_ord]
+        grp_center = grp_center[g_ord]
+        grp_nreps = grp_nreps[g_ord]
+        grp_vsum = grp_vsum[g_ord]
+        grp_med_dist = grp_med_dist[g_ord]
+        grp_pp_dist = grp_pp_dist[g_ord]
+        grp_strand = grp_strand[g_ord]
+
+    if orp_mid.size > 1:
+        o_ord = np.lexsort((-orp_val, orp_rep, orp_mid))
+        orp_mid = orp_mid[o_ord]
+        orp_val = orp_val[o_ord]
+        orp_dist = orp_dist[o_ord]
+        orp_strand = orp_strand[o_ord]
+        orp_rep = orp_rep[o_ord]
+
+    return (
+        grp_mid,
+        grp_val,
+        grp_dist,
+        grp_center,
+        grp_nreps,
+        grp_vsum,
+        grp_med_dist,
+        grp_pp_dist,
+        grp_strand,
+        orp_mid,
+        orp_val,
+        orp_dist,
+        orp_strand,
+        orp_rep,
+    )
+
+
+def _process_repmatch_spooled(
+    files: list[Path],
+    replicate_files: dict[int, str],
+    *,
+    methods: list[str],
+    output_dir: str | Path | None,
+    base_parent: Path,
+    distance: int,
+    distance_step: int,
+    num_required: int,
+    low_limit: int,
+    up_limit: int,
+    fmt_lower: str,
+    summary_ext: str,
+    plot_format: str,
+    strand_aware: bool,
+    generate_plots: bool,
+    temp_dir: str | Path | None = None,
+) -> list[RepMatchResult]:
+    """Two-pass out-of-core chromosome disk-spooled matching with exact genome-wide medians."""
+    num_reps = len(files)
+    rep_ids = list(range(1, num_reps + 1))
+    is_gff = fmt_lower in {"gff", "gff3"}
+    steps_arr = np.asarray(_distance_schedule(distance, distance_step), dtype=np.int64)
+
+    spool_parent: Path | None = None
+    if temp_dir is not None:
+        spool_parent = Path(temp_dir)
+        spool_parent.mkdir(parents=True, exist_ok=True)
+
+    results: list[RepMatchResult] = []
+    n_methods = len(methods)
+
+    with tempfile.TemporaryDirectory(prefix="repmatch_spool_", dir=spool_parent) as tmp_str:
+        spool_root = Path(tmp_str)
+
+        # Step A: stream each replicate file once into per-chromosome binary spools.
+        chrom_in_paths = _spool_replicates_by_chrom(
+            files,
+            spool_root,
+            low_limit=low_limit,
+            up_limit=up_limit,
+        )
+        sorted_chroms = sorted(chrom_in_paths.keys(), key=_natural_chrom_key)
+
+        for m_idx, m in enumerate(methods):
+            is_last_method = m_idx == n_methods - 1
+            method_id = 0 if m == "closest" else 1
+
+            if output_dir is None:
+                run_dir = (
+                    base_parent
+                    / f"repmatch_output_{m}_d{distance}_s{distance_step}_n{num_required}"
+                )
+            elif len(methods) > 1:
+                run_dir = base_parent / m
+            else:
+                run_dir = base_parent
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            method_spool = spool_root / f"pass_{m_idx}_{m}"
+            method_spool.mkdir(parents=True, exist_ok=True)
+
+            rep_val_paths = [method_spool / f"rep_vals_{ri}.bin" for ri in range(num_reps)]
+            med_dist_path = method_spool / "med_dists.bin"
+            pp_dist_path = method_spool / "pp_dists.bin"
+
+            matched_counts = [0] * num_reps
+            orphan_counts = [0] * num_reps
+            total_groups = 0
+            total_orphans = 0
+            max_rep_bin = max(num_reps, 1)
+            hist_counts: dict[int, int] = defaultdict(int)
+            chrom_grp_files: list[tuple[str, Path]] = []
+
+            # Step B (Pass 1): per-chromosome matching, immediate orphan streaming,
+            # genome-wide median value collection, and uncompressed NPZ group spooling.
+            orphan_fh: TextIO | None = None
+            rep_val_fhs: list[BinaryIO] = []
+            med_dist_fh: BinaryIO | None = None
+            pp_dist_fh: BinaryIO | None = None
+            try:
+                orphan_fh = (run_dir / "orphan.txt").open("w", encoding="utf-8")
+                orphan_fh.write("chrom\tmidpoint\tdistance\tvalue\tstrand\treplicate_id\n")
+                for p in rep_val_paths:
+                    rep_val_fhs.append(p.open("wb"))
+                med_dist_fh = med_dist_path.open("wb")
+                if generate_plots:
+                    pp_dist_fh = pp_dist_path.open("wb")
+
+                for c_pos, chrom in enumerate(sorted_chroms):
+                    in_path = chrom_in_paths[chrom]
+                    if not in_path.exists() or in_path.stat().st_size == 0:
+                        if is_last_method:
+                            in_path.unlink(missing_ok=True)
+                        continue
+
+                    (
+                        grp_mid,
+                        grp_val,
+                        grp_dist,
+                        grp_center,
+                        grp_nreps,
+                        grp_vsum,
+                        grp_med_dist,
+                        grp_pp_dist,
+                        grp_strand,
+                        orp_mid,
+                        orp_val,
+                        orp_dist,
+                        orp_strand,
+                        orp_rep,
+                    ) = _match_single_chrom_spooled(
+                        in_path,
+                        num_reps=num_reps,
+                        strand_aware=strand_aware,
+                        steps_arr=steps_arr,
+                        num_required=num_required,
+                        method_id=method_id,
+                        unlink_input=is_last_method,
+                    )
+
+                    n_orp = int(orp_mid.size)
+                    if n_orp > 0:
+                        _write_orphan_block_to_fh(
+                            orphan_fh,
+                            chrom,
+                            orp_mid,
+                            orp_dist,
+                            orp_val,
+                            orp_strand,
+                            orp_rep,
+                        )
+                        total_orphans += n_orp
+                        oc = np.bincount(orp_rep, minlength=num_reps + 1)
+                        for ri in range(num_reps):
+                            orphan_counts[ri] += int(oc[ri + 1])
+                    del orp_mid, orp_val, orp_dist, orp_strand, orp_rep
+
+                    n_grp = int(grp_center.size)
+                    if n_grp > 0:
+                        total_groups += n_grp
+                        for ri in range(num_reps):
+                            col = grp_val[:, ri]
+                            valid = col[~np.isnan(col)]
+                            nv = int(valid.size)
+                            if nv > 0:
+                                matched_counts[ri] += nv
+                                valid.astype(np.float64, copy=False).tofile(rep_val_fhs[ri])
+
+                        grp_med_dist.astype(np.int32, copy=False).tofile(med_dist_fh)
+                        if pp_dist_fh is not None:
+                            grp_pp_dist.astype(np.int64, copy=False).tofile(pp_dist_fh)
+
+                        bmax = int(grp_nreps.max())
+                        if bmax > max_rep_bin:
+                            max_rep_bin = bmax
+                        bc = np.bincount(grp_nreps)
+                        for k in range(2, int(bc.size)):
+                            c_val = int(bc[k])
+                            if c_val > 0:
+                                hist_counts[k] += c_val
+
+                        chrom_grp_path = method_spool / f"chrom_grp_{c_pos}.npz"
+                        np.savez(
+                            chrom_grp_path,
+                            grp_mid=grp_mid,
+                            grp_val=grp_val,
+                            grp_dist=grp_dist,
+                            grp_center=grp_center,
+                            grp_nreps=grp_nreps,
+                            grp_vsum=grp_vsum,
+                            grp_med_dist=grp_med_dist,
+                            grp_pp_dist=grp_pp_dist,
+                            grp_strand=grp_strand,
+                        )
+                        chrom_grp_files.append((chrom, chrom_grp_path))
+
+                    del (
+                        grp_mid,
+                        grp_val,
+                        grp_dist,
+                        grp_center,
+                        grp_nreps,
+                        grp_vsum,
+                        grp_med_dist,
+                        grp_pp_dist,
+                        grp_strand,
+                    )
+            finally:
+                if orphan_fh is not None:
+                    orphan_fh.close()
+                for fh in rep_val_fhs:
+                    fh.close()
+                if med_dist_fh is not None:
+                    med_dist_fh.close()
+                if pp_dist_fh is not None:
+                    pp_dist_fh.close()
+
+            # Step C: exact genome-wide per-replicate medians (loaded one replicate at a time).
+            replicate_medians: dict[int, float] = {}
+            for ri, r_id in enumerate(rep_ids):
+                r_path = rep_val_paths[ri]
+                if matched_counts[ri] == 0:
+                    replicate_medians[r_id] = 0.0
+                else:
+                    buf = np.fromfile(r_path, dtype=np.float64)
+                    replicate_medians[r_id] = _median_float_inplace(buf)
+                    del buf
+                r_path.unlink(missing_ok=True)
+
+            positive_medians = [med for med in replicate_medians.values() if med > 0.0]
+            global_median = _median_float(positive_medians)
+            scales = _compute_compact_scales(
+                rep_ids,
+                replicate_medians,
+                matched_counts,
+                global_median,
+                total_groups,
+            )
+
+            if total_groups > 0:
+                med_dists_arr = np.fromfile(med_dist_path, dtype=np.int32)
+                global_median_distance = _median_int32_as_float_inplace(med_dists_arr)
+                del med_dists_arr
+            else:
+                global_median_distance = 0.0
+            med_dist_path.unlink(missing_ok=True)
+
+            replicate_count_hist: dict[int, int] = {
+                k: 0 for k in range(1, max(2, max_rep_bin + 1))
+            }
+            replicate_count_hist[1] = total_orphans
+            for k, c_val in hist_counts.items():
+                replicate_count_hist[k] = replicate_count_hist.get(k, 0) + c_val
+
+            result = RepMatchResult(
+                method=m,
+                groups=[],
+                orphans=[],
+                replicate_medians=replicate_medians,
+                replicate_files=replicate_files,
+                global_median=global_median,
+                global_median_distance=global_median_distance,
+                replicate_count_hist=replicate_count_hist,
+            )
+            results.append(result)
+
+            _write_key_compact(
+                run_dir / "key.txt",
+                rep_ids=rep_ids,
+                replicate_files=replicate_files,
+                replicate_medians=replicate_medians,
+                matched_counts=matched_counts,
+                orphan_counts=orphan_counts,
+                scales=scales,
+                global_median=global_median,
+                global_median_distance=global_median_distance,
+                total_groups=total_groups,
+                total_orphans=total_orphans,
+            )
+
+            # Step D (Pass 2): stream summary.<gff|txt> and detail.txt one chromosome
+            # at a time using exact genome-wide scales, unlinking each NPZ immediately.
+            summary_path = run_dir / f"summary.{summary_ext}"
+            detail_path = run_dir / "detail.txt"
+            with (
+                summary_path.open("w", encoding="utf-8") as summary_fh,
+                detail_path.open("w", encoding="utf-8") as detail_fh,
+            ):
+                if not is_gff:
+                    summary_fh.write(
+                        "chrom\tmidpoint\tstart\tend\tnormalized_value\tvalue_sum\t"
+                        "median_distance\tnum_replicates\tpeakpeak_distance\tstrand\n"
+                    )
+                detail_fh.write(_detail_header_line(rep_ids))
+
+                for chrom, chrom_grp_path in chrom_grp_files:
+                    with np.load(chrom_grp_path) as npz:
+                        grp_mid = npz["grp_mid"]
+                        grp_val = npz["grp_val"]
+                        grp_dist = npz["grp_dist"]
+                        grp_center = npz["grp_center"]
+                        grp_nreps = npz["grp_nreps"]
+                        grp_vsum = npz["grp_vsum"]
+                        grp_med_dist = npz["grp_med_dist"]
+                        grp_pp_dist = npz["grp_pp_dist"]
+                        grp_strand = npz["grp_strand"]
+
+                    _write_summary_block_to_fh(
+                        summary_fh,
+                        chrom,
+                        grp_val,
+                        grp_center,
+                        grp_nreps,
+                        grp_vsum,
+                        grp_med_dist,
+                        grp_pp_dist,
+                        grp_strand,
+                        scales,
+                        is_gff=is_gff,
+                    )
+                    _write_detail_block_to_fh(
+                        detail_fh,
+                        chrom,
+                        grp_mid,
+                        grp_val,
+                        grp_dist,
+                        grp_center,
+                        grp_nreps,
+                        grp_vsum,
+                        grp_med_dist,
+                        grp_pp_dist,
+                        rep_ids,
+                        scales,
+                    )
+                    del (
+                        grp_mid,
+                        grp_val,
+                        grp_dist,
+                        grp_center,
+                        grp_nreps,
+                        grp_vsum,
+                        grp_med_dist,
+                        grp_pp_dist,
+                        grp_strand,
+                    )
+                    chrom_grp_path.unlink(missing_ok=True)
+
+            if generate_plots:
+                if total_groups > 0 and pp_dist_path.exists():
+                    pp_all = np.fromfile(pp_dist_path, dtype=np.int64)
+                else:
+                    pp_all = np.empty(0, dtype=np.int64)
+                _generate_repmatch_plots(
+                    result,
+                    run_dir,
+                    plot_format=plot_format,
+                    peakpeak_distances=pp_all,
+                )
+                del pp_all
+                pp_dist_path.unlink(missing_ok=True)
+
+    return results
 
 
 def _process_repmatch_compact(
@@ -2286,8 +3163,44 @@ def _process_repmatch_compact(
     plot_format: str,
     strand_aware: bool,
     generate_plots: bool,
+    spool_threshold: int = 10_000_000,
+    temp_dir: str | Path | None = None,
+    estimated_peaks: int | None = None,
 ) -> list[RepMatchResult]:
     """Execute end-to-end compact columnar + Numba matching and streaming output."""
+    if spool_threshold < 0:
+        raise ValueError(f"spool_threshold must be >= 0, got {spool_threshold}")
+
+    if spool_threshold == 0:
+        use_spool = True
+    else:
+        total_est_peaks = (
+            estimated_peaks
+            if estimated_peaks is not None
+            else sum(count_peak_records_fast(p) for p in files)
+        )
+        use_spool = total_est_peaks >= spool_threshold
+
+    if use_spool:
+        return _process_repmatch_spooled(
+            files,
+            replicate_files,
+            methods=methods,
+            output_dir=output_dir,
+            base_parent=base_parent,
+            distance=distance,
+            distance_step=distance_step,
+            num_required=num_required,
+            low_limit=low_limit,
+            up_limit=up_limit,
+            fmt_lower=fmt_lower,
+            summary_ext=summary_ext,
+            plot_format=plot_format,
+            strand_aware=strand_aware,
+            generate_plots=generate_plots,
+            temp_dir=temp_dir,
+        )
+
     num_reps = len(files)
     rep_ids = list(range(1, num_reps + 1))
 
@@ -2351,26 +3264,13 @@ def _process_repmatch_compact(
         positive_medians = [med for med in replicate_medians.values() if med > 0.0]
         global_median = _median_float(positive_medians)
 
-        scales = np.empty(num_reps, dtype=np.float64)
-        warned_zero_global = False
-        for ri, r_id in enumerate(rep_ids):
-            rep_med = replicate_medians[r_id]
-            if rep_med > 0.0 and global_median > 0.0:
-                scales[ri] = global_median / rep_med
-            elif global_median == 0.0:
-                if not warned_zero_global and total_groups > 0:
-                    logger.warning(
-                        "Global replicate median is 0.0; setting normalized values to 0.0."
-                    )
-                    warned_zero_global = True
-                scales[ri] = 0.0
-            else:
-                if matched_counts[ri] > 0:
-                    logger.warning(
-                        "Replicate %d has median 0.0; using raw value without median scaling.",
-                        r_id,
-                    )
-                scales[ri] = 1.0
+        scales = _compute_compact_scales(
+            rep_ids,
+            replicate_medians,
+            matched_counts,
+            global_median,
+            total_groups,
+        )
 
         if total_groups > 0:
             dist_buf = np.empty(total_groups, dtype=np.float64)
@@ -2471,6 +3371,8 @@ def process_repmatch_files(
     strand_aware: bool = False,
     generate_plots: bool = True,
     low_memory: bool = False,
+    spool_threshold: int = 10_000_000,
+    temp_dir: str | Path | None = None,
 ) -> list[RepMatchResult]:
     """Run multi-replicate matching on replicate peak files or directories.
 
@@ -2479,8 +3381,11 @@ def process_repmatch_files(
 
     When ``low_memory=True``, runs the compact columnar NumPy + Numba matching
     and streaming serialization pipeline without materializing ``MatchedGroup``
-    or ``ReplicatePeak`` Python objects (ideal for mammalian nucleosome cohorts
-    with millions of peaks across many replicates).
+    or ``ReplicatePeak`` Python objects. When estimated total input peaks meet
+    or exceed ``spool_threshold`` (or ``spool_threshold == 0``), automatically
+    uses two-pass out-of-core chromosome disk spooling inside ``temp_dir`` to
+    keep peak RAM ~1 GB while preserving **100% exact genome-wide median
+    normalization**.
     """
     fmt_lower = fmt.lower()
     if fmt_lower not in _VALID_FORMATS:
@@ -2502,6 +3407,8 @@ def process_repmatch_files(
         raise ValueError(f"num_required must be >= 2, got {num_required}")
     if low_limit > up_limit:
         raise ValueError(f"low_limit ({low_limit}) must be <= up_limit ({up_limit})")
+    if spool_threshold < 0:
+        raise ValueError(f"spool_threshold must be >= 0, got {spool_threshold}")
 
     files = discover_replicate_files(input_paths)
     replicate_files: dict[int, str] = {
@@ -2509,7 +3416,12 @@ def process_repmatch_files(
     }
 
     # Pre-flight resource estimation and memory safety logging.
-    est = estimate_repmatch_resources(files, low_memory=low_memory, method=method)
+    est = estimate_repmatch_resources(
+        files,
+        low_memory=low_memory,
+        method=method,
+        spool_threshold=spool_threshold,
+    )
     if est.exceeds_safe_ram:
         logger.warning("\n%s", format_resource_report(est))
     elif est.estimated_peaks >= 500_000:
@@ -2545,6 +3457,9 @@ def process_repmatch_files(
             plot_format=plot_format,
             strand_aware=strand_aware,
             generate_plots=generate_plots,
+            spool_threshold=spool_threshold,
+            temp_dir=temp_dir,
+            estimated_peaks=est.estimated_peaks,
         )
 
     replicates: dict[int, list[ReplicatePeak]] = {}

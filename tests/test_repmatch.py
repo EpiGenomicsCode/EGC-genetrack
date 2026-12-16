@@ -1150,7 +1150,7 @@ def test_resources_repmatch_mammalian_10m_x_8_cohort_8gb_vs_64gb(
     # 10M nucleosome peaks per sample x 8 replicates = 80,000,000 total peaks
     monkeypatch.setattr(res_mod, "count_peak_records_fast", lambda p: 10_000_000)
 
-    # Auto mode (low_memory=None) should activate compact mode (>= 1M peaks)
+    # Auto mode (low_memory=None) should activate two-pass disk-spooled mode (>= 10M peaks)
     est_8gb_auto = estimate_repmatch_resources(
         fake_reps, low_memory=None, method="closest", system_ram_bytes=8 * 1024**3
     )
@@ -1165,34 +1165,57 @@ def test_resources_repmatch_mammalian_10m_x_8_cohort_8gb_vs_64gb(
     assert est_8gb_auto.num_replicates == 8
     assert est_8gb_auto.estimated_peaks == 80_000_000
     assert "low-memory" in est_8gb_auto.mode_label.lower()
+    assert "disk-spooled" in est_8gb_auto.mode_label.lower()
+    assert "genome-wide" in est_8gb_auto.mode_label.lower()
 
-    # Compact mode (~4.15 GB) is ~10x smaller than full Python-object mode (~40.6 GB)
-    assert 3_500.0 <= est_8gb_auto.estimated_peak_mb <= 5_000.0
+    # Two-pass disk-spooled mode keeps 10M x 8 peak RAM ~700-900 MB + ~2.5-3.5 GB temp disk spool
+    assert 650.0 <= est_8gb_auto.estimated_peak_mb <= 950.0
+    assert 2_400.0 <= est_8gb_auto.estimated_temp_disk_mb <= 3_600.0
+    assert est_8gb_auto.exceeds_safe_ram is False
+    assert est_8gb_auto.warnings == []
+
+    # Full Python-object mode (~40.6 GB) still triggers OOM warning and zero temp disk spool
     assert est_8gb_full.estimated_peak_mb > 35_000.0
+    assert est_8gb_full.estimated_temp_disk_mb == 0.0
     assert est_8gb_full.exceeds_safe_ram is True
+    assert len(est_8gb_full.warnings) >= 1
 
-    # On an 8 GB host (< 16 GB), extreme 10M x 8 cohort emits warnings + sharding caveat tip
-    assert len(est_8gb_auto.warnings) >= 1
-    assert any("chromosome" in tip.lower() and "median" in tip.lower() for tip in est_8gb_auto.tips)
+    # Tips must explain genome-wide disk spooling + --temp-dir / $TMPDIR and NEVER recommend sharding
+    assert any("--temp-dir" in tip and "genome-wide" in tip.lower() for tip in est_8gb_auto.tips)
     assert any("-F" in tip for tip in est_8gb_auto.tips)
+    for est_obj in (est_8gb_auto, est_64gb_auto, est_8gb_full):
+        all_msg = " ".join(est_obj.warnings + est_obj.tips).lower()
+        assert "shard" not in all_msg
 
-    # On a 64 GB host, compact mode fits comfortably with zero warnings
+    # On a 64 GB host, spooled mode also fits with zero warnings
     assert est_64gb_auto.exceeds_safe_ram is False
     assert est_64gb_auto.warnings == []
 
-    # 15M x 10 cohort on 8 GB host exceeds 70% RAM even in compact mode
+    # 15M x 10 = 150M cohort in spooled mode: ~1.1-1.4 GB RAM + ~4.5-6.0 GB temp disk spool
     fake_reps_10 = [tmp_path / f"S_nuc_rep{i}.gff" for i in range(1, 11)]
     monkeypatch.setattr(res_mod, "count_peak_records_fast", lambda p: 15_000_000)
     est_15m_10_8gb = estimate_repmatch_resources(
         fake_reps_10, low_memory=True, method="closest", system_ram_bytes=8 * 1024**3
     )
-    assert est_15m_10_8gb.exceeds_safe_ram is True
+    assert "disk-spooled" in est_15m_10_8gb.mode_label.lower()
+    assert 1_000.0 <= est_15m_10_8gb.estimated_peak_mb <= 1_450.0
+    assert 4_500.0 <= est_15m_10_8gb.estimated_temp_disk_mb <= 6_200.0
+    assert est_15m_10_8gb.exceeds_safe_ram is False
+    assert est_15m_10_8gb.warnings == []
+    assert "shard" not in " ".join(est_15m_10_8gb.warnings + est_15m_10_8gb.tips).lower()
 
-    report = format_resource_report(est_8gb_auto)
-    assert "repmatch" in report
-    assert "80,000,000" in report
-    assert "WARNING:" in report
-    assert "Tip:" in report
+    # Report displays temp disk spool line when > 0 and omits it when == 0
+    report_spooled = format_resource_report(est_8gb_auto)
+    assert "repmatch" in report_spooled
+    assert "80,000,000" in report_spooled
+    assert "Estimated temp disk spool:" in report_spooled
+    assert "Tip:" in report_spooled
+    assert "shard" not in report_spooled.lower()
+
+    report_full = format_resource_report(est_8gb_full)
+    assert "Estimated temp disk spool:" not in report_full
+    assert "WARNING:" in report_full
+    assert "shard" not in report_full.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1264,5 +1287,358 @@ def test_repmatch_low_memory_6rep_x_100k_speed_and_correctness(
         assert sum(1 for _ in fh) == n_peaks + 1
     with (out_dir / "orphan.txt").open("r", encoding="utf-8") as fh:
         assert sum(1 for _ in fh) == 1
+
+
+# ---------------------------------------------------------------------------
+# 9. Two-pass chromosome disk spooling: exact genome-wide normalization,
+#    byte-for-byte parity, cleanup, LRU FD cap, and window-edge semantics
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("fmt", ["gff", "txt"])
+def test_spooled_skewed_multichrom_parity_and_interchrom_ratios(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Prove 100% byte-for-byte parity and exact genome-wide normalization across
+    standard, unspooled low-memory, and disk-spooled low-memory modes on a skewed
+    multi-chromosome cohort (chr1 1x, chr19 5x, chrX 0.5x in male rep, chrM 50x).
+    """
+    r1 = tmp_path / "female_rep1_1x.gff"
+    r2 = tmp_path / "female_rep2_2x.gff"
+    r3 = tmp_path / "male_rep3_4x.gff.gz"
+
+    rows1: list[tuple[str, int, int, float, str]] = []
+    rows2: list[tuple[str, int, int, float, str]] = []
+    rows3: list[tuple[str, int, int, float, str]] = []
+
+    # chr1: 24 baseline loci (1x depth = 100), alternating '+' and '-',
+    # including progressive distance_step=10 offsets and a closest-vs-largest locus.
+    for i in range(24):
+        pos = 1_000 + i * 500
+        strand = "+" if i % 2 == 0 else "-"
+        rows1.append(("chr1", pos - 10, pos + 10, 100.0, strand))
+        rows2.append(("chr1", pos - 10 + 4, pos + 10 + 4, 200.0, strand))
+        rows3.append(("chr1", pos - 10 + 18, pos + 10 + 18, 400.0, strand))
+
+    # Add a closest-vs-largest competing pair on chr1 '+' (rep2 has closer weak & farther strong)
+    rows1.append(("chr1", 20_000 - 10, 20_000 + 10, 100.0, "+"))
+    rows2.append(("chr1", 20_004 - 10, 20_004 + 10, 40.0, "+"))
+    rows2.append(("chr1", 20_022 - 10, 20_022 + 10, 900.0, "+"))
+
+    # Partial matches (2-of-3) + orphans on chr1
+    rows1.append(("chr1", 25_000 - 10, 25_000 + 10, 100.0, "-"))
+    rows3.append(("chr1", 25_006 - 10, 25_006 + 10, 400.0, "-"))
+    rows2.append(("chr1", 30_000 - 10, 30_000 + 10, 200.0, "+"))
+    rows3.append(("chr1", 30_012 - 10, 30_012 + 10, 400.0, "+"))
+    rows1.append(("chr1", 40_000 - 10, 40_000 + 10, 100.0, "+"))  # orphan
+
+    # chr19: 5x depth across all 3 replicates (500 / 1000 / 2000)
+    for i in range(4):
+        pos = 2_000 + i * 400
+        strand = "+" if i % 2 == 0 else "-"
+        rows1.append(("chr19", pos - 10, pos + 10, 500.0, strand))
+        rows2.append(("chr19", pos - 10 + 3, pos + 10 + 3, 1_000.0, strand))
+        rows3.append(("chr19", pos - 10 + 6, pos + 10 + 6, 2_000.0, strand))
+
+    # chrX: 1x in female reps 1 & 2 (100 / 200), 0.5x in male rep 3 (200 instead of 400)
+    for i in range(4):
+        pos = 3_000 + i * 400
+        strand = "+" if i % 2 == 0 else "-"
+        rows1.append(("chrX", pos - 10, pos + 10, 100.0, strand))
+        rows2.append(("chrX", pos - 10 + 2, pos + 10 + 2, 200.0, strand))
+        rows3.append(("chrX", pos - 10 + 5, pos + 10 + 5, 200.0, strand))
+    rows3.append(("chrX", 9_000 - 10, 9_000 + 10, 150.0, "-"))  # orphan on chrX
+
+    # chrM: 50x depth across all 3 replicates (5000 / 10000 / 20000)
+    for i in range(4):
+        pos = 4_000 + i * 400
+        strand = "+" if i % 2 == 0 else "-"
+        rows1.append(("chrM", pos - 10, pos + 10, 5_000.0, strand))
+        rows2.append(("chrM", pos - 10 + 1, pos + 10 + 1, 10_000.0, strand))
+        rows3.append(("chrM", pos - 10 + 3, pos + 10 + 3, 20_000.0, strand))
+
+    # Deliberately write chromosomes out of natural order to verify deterministic sorting
+    _write_genetrack_gff(r1, list(reversed(rows1)))
+    _write_genetrack_gff(r2, rows2)
+    _write_genetrack_gff(r3, list(reversed(rows3)), gz=True)
+
+    out_std = tmp_path / f"std_{fmt}"
+    out_unspooled = tmp_path / f"unspooled_{fmt}"
+    out_spooled = tmp_path / f"spooled_{fmt}"
+    spool_dir = tmp_path / f"spool_{fmt}"
+
+    common_kwargs = dict(
+        method="all",
+        distance=25,
+        distance_step=10,
+        num_required=2,
+        fmt=fmt,
+        strand_aware=True,
+        generate_plots=False,
+    )
+
+    res_std = process_repmatch_files(
+        [r1, r2, r3], output_dir=out_std, low_memory=False, **common_kwargs
+    )
+    res_unspooled = process_repmatch_files(
+        [r1, r2, r3],
+        output_dir=out_unspooled,
+        low_memory=True,
+        spool_threshold=10_000_000,
+        **common_kwargs,
+    )
+    res_spooled = process_repmatch_files(
+        [r1, r2, r3],
+        output_dir=out_spooled,
+        low_memory=True,
+        spool_threshold=1,
+        temp_dir=spool_dir,
+        **common_kwargs,
+    )
+
+    # 1. Exact metadata parity across all 3 modes
+    _assert_result_metadata_parity(res_std, res_unspooled)
+    _assert_result_metadata_parity(res_std, res_spooled)
+
+    # 2. 100% byte-for-byte identical outputs across all 3 modes for both closest & largest
+    _assert_repmatch_dirs_byte_identical(
+        out_std, out_unspooled, fmt=fmt, methods=("closest", "largest")
+    )
+    _assert_repmatch_dirs_byte_identical(
+        out_std, out_spooled, fmt=fmt, methods=("closest", "largest")
+    )
+
+    # 3. Temp spool directory must be completely clean (zero leftover dirs or files)
+    assert spool_dir.is_dir()
+    assert list(spool_dir.iterdir()) == []
+
+    # 4. Quantitative proof that genome-wide normalization preserves true inter-chromosomal
+    #    occupancy ratios: chr19/chr1 == 5x, chrM/chr1 == 50x, and male rep3 chrX/chr1 == 0.5x
+    detail_lines = (out_spooled / "closest" / "detail.txt").read_text(encoding="utf-8").splitlines()
+    header = detail_lines[0].split("\t")
+    col_idx = {name: idx for idx, name in enumerate(header)}
+
+    norm_by_chrom: dict[str, list[float]] = {"chr1": [], "chr19": [], "chrX": [], "chrM": []}
+    rep3_norm_by_chrom: dict[str, list[float]] = {"chr1": [], "chr19": [], "chrX": [], "chrM": []}
+    for line in detail_lines[1:]:
+        cols = line.split("\t")
+        ch = cols[col_idx["chrom"]]
+        if ch in norm_by_chrom:
+            norm_by_chrom[ch].append(float(cols[col_idx["normalized_value"]]))
+            r3_nv = cols[col_idx["rep3_norm_value"]]
+            if r3_nv != ".":
+                rep3_norm_by_chrom[ch].append(float(r3_nv))
+
+    import statistics
+
+    chr1_med = statistics.median(norm_by_chrom["chr1"])
+    chr19_med = statistics.median(norm_by_chrom["chr19"])
+    chrM_med = statistics.median(norm_by_chrom["chrM"])
+    rep3_chr1_med = statistics.median(rep3_norm_by_chrom["chr1"])
+    rep3_chrX_med = statistics.median(rep3_norm_by_chrom["chrX"])
+
+    assert chr19_med / chr1_med == pytest.approx(5.0)
+    assert chrM_med / chr1_med == pytest.approx(50.0)
+    assert rep3_chrX_med / rep3_chr1_med == pytest.approx(0.5)
+
+    # Contrast: independent per-chromosome normalization on chrX alone falsely equalizes
+    # male rep3 chrX to 1.0x (200.0 instead of 100.0), destroying the true 0.5x haploid ratio!
+    chrx_only_reps = {
+        1: [p for p in parse_replicate_file(r1, 1) if p.chrom == "chrX"],
+        2: [p for p in parse_replicate_file(r2, 2) if p.chrom == "chrX"],
+        3: [p for p in parse_replicate_file(r3, 3) if p.chrom == "chrX"],
+    }
+    biased_chrx = match_replicates(
+        chrx_only_reps, method="closest", distance=25, distance_step=10, strand_aware=True
+    )
+    biased_rep3_chrx = statistics.median(g.normalized_values[3] for g in biased_chrx.groups)
+    assert biased_rep3_chrx / rep3_chr1_med == pytest.approx(1.0)
+
+
+def test_repmatch_window_edge_and_single_linkage_expansion(tmp_path: Path) -> None:
+    """Verify exact inclusive distance boundary and multi-replicate [min_mid - d, max_mid + d] expansion."""
+    # Case 1: exact boundary |mid2 - mid1| == distance matches; distance + 1 stays orphan.
+    # Case 2: single-linkage expansion:
+    #   rep1 at 1000 (seed), rep2 at 1020 (|1020 - 1000| == 20 -> joins; span [1000, 1020]),
+    #   rep3 at 1040 (|1040 - 1020| == 20 -> within [min_mid - 20, max_mid + 20] = [980, 1040] -> joins!),
+    #   rep4 at 1061 (|1061 - 1040| == 21 > 20 -> outside [980, 1060] -> orphan!).
+    # Case 3: reverse-order single-linkage expansion (rep2 is at 2040, rep3 is at 2020):
+    #   rep1 seeds at 2000; on first pass rep2 (2040) misses, rep3 (2020) matches and expands
+    #   max_mid to 2020; next iteration re-checks remaining rep2 (2040) which now matches!
+    r1 = tmp_path / "edge_r1.gff"
+    r2 = tmp_path / "edge_r2.gff"
+    r3 = tmp_path / "edge_r3.gff"
+    r4 = tmp_path / "edge_r4.gff"
+
+    _write_cwpair_gff(
+        r1,
+        [
+            ("chr1", 100, 100.0, 35),
+            ("chr1", 500, 100.0, 35),
+            ("chr1", 1000, 200.0, 35),
+            ("chr1", 2000, 200.0, 35),
+        ],
+    )
+    _write_cwpair_gff(
+        r2,
+        [
+            ("chr1", 120, 100.0, 35),   # exact distance == 20 -> match with 100
+            ("chr1", 521, 100.0, 35),   # distance + 1 == 21 -> orphan
+            ("chr1", 1020, 150.0, 35),  # expands span to [1000, 1020]
+            ("chr1", 2040, 150.0, 35),  # picked up on 2nd inner iteration after rep3 expands span
+        ],
+    )
+    _write_cwpair_gff(
+        r3,
+        [
+            ("chr1", 1040, 140.0, 35),  # joins via expanded [980, 1040]
+            ("chr1", 2020, 140.0, 35),  # expands span to [2000, 2020]
+        ],
+    )
+    _write_cwpair_gff(
+        r4,
+        [
+            ("chr1", 1061, 130.0, 35),  # 21 bp past 1040 -> stays orphan
+        ],
+    )
+
+    out_std = tmp_path / "edge_std"
+    out_low = tmp_path / "edge_low"
+    out_spool = tmp_path / "edge_spool"
+    spool_tmp = tmp_path / "edge_tmp"
+
+    std_res = process_repmatch_files(
+        [r1, r2, r3, r4],
+        output_dir=out_std,
+        method="closest",
+        distance=20,
+        distance_step=0,
+        num_required=2,
+        generate_plots=False,
+        low_memory=False,
+    )
+    low_res = process_repmatch_files(
+        [r1, r2, r3, r4],
+        output_dir=out_low,
+        method="closest",
+        distance=20,
+        distance_step=0,
+        num_required=2,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=10_000_000,
+    )
+    spool_res = process_repmatch_files(
+        [r1, r2, r3, r4],
+        output_dir=out_spool,
+        method="closest",
+        distance=20,
+        distance_step=0,
+        num_required=2,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_tmp,
+    )
+
+    g_list = std_res[0].groups
+    assert len(g_list) == 3
+    by_mid = {g.midpoint: g for g in g_list}
+    # Boundary match: 100 & 120 -> midpoint 110, peakpeak_distance 20
+    assert set(by_mid[110].peaks.keys()) == {1, 2}
+    assert by_mid[110].peakpeak_distance == 20
+    # Forward single-linkage chain: 1000, 1020, 1040 -> midpoint 1020, pp_dist 40
+    assert set(by_mid[1020].peaks.keys()) == {1, 2, 3}
+    assert by_mid[1020].peakpeak_distance == 40
+    # Reverse-order single-linkage chain: 2000, 2020, 2040 -> midpoint 2020, pp_dist 40
+    assert set(by_mid[2020].peaks.keys()) == {1, 2, 3}
+    assert by_mid[2020].peakpeak_distance == 40
+    # Orphans: 500 (rep1), 521 (rep2), 1061 (rep4)
+    assert {(p.replicate_id, p.midpoint) for p in std_res[0].orphans} == {
+        (1, 500),
+        (2, 521),
+        (4, 1061),
+    }
+
+    _assert_result_metadata_parity(std_res, low_res)
+    _assert_result_metadata_parity(std_res, spool_res)
+    _assert_repmatch_dirs_byte_identical(out_std, out_low, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_spool, fmt="gff")
+    assert list(spool_tmp.iterdir()) == []
+
+
+def test_spooled_many_contigs_lru_handles_plots_and_python_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify disk spooling with >64 contigs (LRU FD cap), plots, mixed formats, and Python fallback."""
+    import genetrack.repmatch as repmatch_mod
+
+    # 90 contigs (> _SPOOL_MAX_OPEN_FILES == 64) to exercise LRU eviction and reopening.
+    f1 = tmp_path / "contigs_rep1.bed"
+    f2 = tmp_path / "contigs_rep2.txt"
+    bed_lines = ["track name=contigs\n"]
+    txt_lines = ["chrom\tstart\tend\tvalue\tcw_distance\n"]
+    for i in range(90):
+        contig = f"contig_{i:03d}"
+        mid = 200 + i
+        bed_lines.append(f"{contig}\t{mid - 1}\t{mid}\tcw_distance=30\t{50.0 + i:.1f}\t+\n")
+        txt_lines.append(f"{contig}\t{mid + 3}\t{mid + 4}\t{100.0 + 2 * i:.1f}\t32\n")
+    # Add an extra out-of-range peak filtered by up_limit=100
+    bed_lines.append("contig_000\t999\t1000\tcw_distance=250\t999.0\t+\n")
+    txt_lines.append("contig_000\t1000\t1001\t999.0\t250\n")
+
+    f1.write_text("".join(bed_lines), encoding="utf-8")
+    f2.write_text("".join(txt_lines), encoding="utf-8")
+
+    out_std = tmp_path / "lru_std"
+    out_spool_nb = tmp_path / "lru_spool_nb"
+    out_spool_py = tmp_path / "lru_spool_py"
+    spool_dir = tmp_path / "lru_spool_tmp"
+
+    std_res = process_repmatch_files(
+        [f1, f2],
+        output_dir=out_std,
+        distance=15,
+        low_limit=0,
+        up_limit=100,
+        plot_format="png",
+        generate_plots=True,
+        low_memory=False,
+    )
+    nb_res = process_repmatch_files(
+        [f1, f2],
+        output_dir=out_spool_nb,
+        distance=15,
+        low_limit=0,
+        up_limit=100,
+        plot_format="png",
+        generate_plots=True,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_dir,
+    )
+    assert list(spool_dir.iterdir()) == []
+    assert (out_spool_nb / "histogram.png").stat().st_size > 0
+    assert (out_spool_nb / "combined.png").stat().st_size > 0
+
+    monkeypatch.setattr(repmatch_mod, "_HAS_NUMBA", False)
+    py_res = process_repmatch_files(
+        [f1, f2],
+        output_dir=out_spool_py,
+        distance=15,
+        low_limit=0,
+        up_limit=100,
+        generate_plots=False,
+        low_memory=True,
+        spool_threshold=0,
+        temp_dir=spool_dir,
+    )
+    assert list(spool_dir.iterdir()) == []
+
+    _assert_result_metadata_parity(std_res, nb_res)
+    _assert_result_metadata_parity(std_res, py_res)
+    _assert_repmatch_dirs_byte_identical(out_std, out_spool_nb, fmt="gff")
+    _assert_repmatch_dirs_byte_identical(out_std, out_spool_py, fmt="gff")
+
 
 
