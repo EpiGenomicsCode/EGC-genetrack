@@ -1,0 +1,59 @@
+cff-version: 1.2.0
+message: "If you use EGC-genetrack in your research, please cite this repository along with the original GeneTrack and ChIP-exo papers listed in references."
+type: software
+title: "EGC-genetrack"
+version: "3.0.0"
+license: MIT
+repository-code: "https://github.com/EpiGenomicsCode/EGC-genetrack"
+url: "https://github.com/EpiGenomicsCode/EGC-genetrack"
+abstract: "Modernized, high-speed Python suite consolidating GeneTrack, CWPair, and RepMatch with direct BAM support and modern statistical defaults for ChIP-exo, ChIP-seq, MNase-seq, and ATAC-seq genomics."
+authors:
+  - family-names: "Lai"
+    given-names: "William"
+  - name: "EpiGenomicsCode Contributors"
+keywords:
+  - bioinformatics
+  - genomics
+  - chip-exo
+  - chip-seq
+  - mnase-seq
+  - atac-seq
+  - genetrack
+  - peak-calling
+  - cwpair
+  - repmatch
+references:
+  - type: article
+    authors:
+      - family-names: "Albert"
+        given-names: "Istvan"
+      - family-names: "Wachi"
+        given-names: "Shinichiro"
+      - family-names: "Jiang"
+        given-names: "Cizhong"
+      - family-names: "Pugh"
+        given-names: "B. Franklin"
+    title: "GeneTrack—a genomic data processing and visualization framework"
+    journal: "Bioinformatics"
+    volume: 24
+    issue: 10
+    start: 1305
+    end: 1306
+    year: 2008
+    doi: "10.1093/bioinformatics/btn119"
+    url: "https://pubmed.ncbi.nlm.nih.gov/18388141/"
+  - type: article
+    authors:
+      - family-names: "Rhee"
+        given-names: "Ho Sung"
+      - family-names: "Pugh"
+        given-names: "B. Franklin"
+    title: "Comprehensive genome-wide protein-DNA interactions detected at single-nucleotide resolution"
+    journal: "Cell"
+    volume: 147
+    issue: 6
+    start: 1408
+    end: 1419
+    year: 2011
+    doi: "10.1016/j.cell.2011.11.013"
+    url: "https://pubmed.ncbi.nlm.nih.gov/22153082/"

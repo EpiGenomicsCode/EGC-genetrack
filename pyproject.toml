@@ -20,6 +20,11 @@ dependencies = [
     "numba>=0.60",
 ]
 
+[project.urls]
+Homepage = "https://github.com/EpiGenomicsCode/EGC-genetrack"
+Repository = "https://github.com/EpiGenomicsCode/EGC-genetrack"
+Issues = "https://github.com/EpiGenomicsCode/EGC-genetrack/issues"
+
 [project.optional-dependencies]
 bam = ["pysam>=0.22"]
 dev = ["pytest>=8.0"]
